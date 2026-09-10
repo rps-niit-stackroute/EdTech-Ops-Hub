@@ -364,3 +364,70 @@ describe("Attendance — Consolidate Multiple Days", () => {
     expect(screen.getByText(/No schedule found for/)).toBeInTheDocument();
   });
 });
+
+describe("Attendance — Feedback Only", () => {
+  async function openFeedbackTab(user) {
+    render(<Attendance />);
+    await user.click(screen.getByTestId("attendance-tab-feedback"));
+  }
+
+  test("submit stays disabled until tracker, feedback and program are all set", async () => {
+    api.get.mockResolvedValue({ data: { programs: [{ id: "p1", name: "Prog" }] } });
+    const user = userEvent.setup();
+    await openFeedbackTab(user);
+
+    expect(screen.getByTestId("feedback-process-btn")).toBeDisabled();
+    await user.upload(screen.getByTestId("feedback-tracker-input"), xlsxFile());
+    await user.upload(screen.getByTestId("feedback-feedback-input"), xlsxFile("feedback.xlsx"));
+    expect(screen.getByTestId("feedback-process-btn")).toBeDisabled(); // program still missing
+
+    await user.click(screen.getByTestId("feedback-program-select"));
+    await user.click(await screen.findByText("Prog"));
+    expect(screen.getByTestId("feedback-process-btn")).toBeEnabled();
+  });
+
+  test("consolidates feedback without any Teams file and shows the summary", async () => {
+    api.get.mockResolvedValue({ data: { programs: [{ id: "p1", name: "Prog" }] } });
+    api.post.mockImplementation((url) => {
+      if (url === "/attendance/feedback-only") {
+        return Promise.resolve(blobResponse(
+          { feedback: { sheet_found: true, added: 3, skipped_existing_dates: 1, unmatched_rows: 0, unmatched_dates: [] } },
+          "Tracker_7thSep.xlsx",
+        ));
+      }
+      return Promise.reject(new Error("unexpected " + url));
+    });
+    const user = userEvent.setup();
+    await openFeedbackTab(user);
+
+    await user.upload(screen.getByTestId("feedback-tracker-input"), xlsxFile());
+    await user.upload(screen.getByTestId("feedback-feedback-input"), xlsxFile("feedback.xlsx"));
+    await user.click(screen.getByTestId("feedback-program-select"));
+    await user.click(await screen.findByText("Prog"));
+    await user.click(screen.getByTestId("feedback-process-btn"));
+
+    await waitFor(() => expect(screen.getByTestId("feedback-success")).toBeInTheDocument());
+    expect(screen.getByTestId("feedback-only-summary")).toHaveTextContent("3");
+    expect(screen.getByTestId("feedback-download-btn")).toHaveTextContent("Tracker_7thSep.xlsx");
+
+    const call = api.post.mock.calls.find(([u]) => u === "/attendance/feedback-only");
+    expect(call[2].responseType).toBe("blob");
+  });
+
+  test("processing failure shows the error card", async () => {
+    api.get.mockResolvedValue({ data: { programs: [{ id: "p1", name: "Prog" }] } });
+    api.post.mockRejectedValue(
+      apiError({ data: { text: () => Promise.resolve(JSON.stringify({ detail: "Bad feedback file" })) } }));
+    const user = userEvent.setup();
+    await openFeedbackTab(user);
+
+    await user.upload(screen.getByTestId("feedback-tracker-input"), xlsxFile());
+    await user.upload(screen.getByTestId("feedback-feedback-input"), xlsxFile("feedback.xlsx"));
+    await user.click(screen.getByTestId("feedback-program-select"));
+    await user.click(await screen.findByText("Prog"));
+    await user.click(screen.getByTestId("feedback-process-btn"));
+
+    await waitFor(() => expect(screen.getByTestId("feedback-error")).toBeInTheDocument());
+    expect(screen.getByText("Bad feedback file")).toBeInTheDocument();
+  });
+});

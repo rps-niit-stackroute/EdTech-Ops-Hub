@@ -158,6 +158,57 @@ class TestAttendanceBatch:
         assert r.status_code == 400
 
 
+def _tracker_with_feedback_sheet_bytes():
+    wb = openpyxl.Workbook()
+    wb.active.title = "Consolidated Report"
+    fb = wb.create_sheet("Feedback")
+    fb.append(["Sno", "Date", "Module Name", "Faculty", "Participant Name",
+               "Please share your key takeaway", "Rating", "Any other feedback"])
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def _feedback_export_bytes():
+    from datetime import datetime
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["Completion time", "Participant Name", "Key takeaway", "Rating scale"])
+    ws.append([datetime(2026, 9, 20, 12, 0), "IT_Learner_1", "Learnt a lot", "Good"])
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+class TestFeedbackOnly:
+    def test_feedback_only_needs_a_program(self, admin_client):
+        files = {
+            "tracker": ("tracker.xlsx", _tracker_with_feedback_sheet_bytes(), XLSX_CT),
+            "feedback": ("feedback.xlsx", _feedback_export_bytes(), XLSX_CT),
+        }
+        r = admin_client.post("/api/attendance/feedback-only", files=files)
+        assert r.status_code == 400
+
+    def test_feedback_only_consolidates_without_any_teams_file(self, admin_client, new_program):
+        # give the program a session on the feedback date so the row can be matched
+        admin_client.post("/api/sessions", json={
+            "program_id": new_program["id"], "date": "2026-09-20",
+            "start_time": "10:00", "end_time": "12:00",
+            "mentor_name": "IT_Mentor_A", "topic": "Module X",
+        })
+        files = {
+            "tracker": ("tracker_01stSep.xlsx", _tracker_with_feedback_sheet_bytes(), XLSX_CT),
+            "feedback": ("feedback.xlsx", _feedback_export_bytes(), XLSX_CT),
+        }
+        r = admin_client.post("/api/attendance/feedback-only", files=files,
+                              data={"program_id": new_program["id"]})
+        assert r.status_code == 200, r.text
+        assert "spreadsheetml" in r.headers["content-type"]
+        info = json.loads(unquote(r.headers["x-process-info"]))
+        assert info["feedback"]["added"] == 1
+        assert unquote(r.headers["x-output-filename"]) == "tracker_20thSep.xlsx"
+
+
 class TestAuditLog:
     def test_audit_log_lists_recent_actions(self, admin_client, new_program):
         r = admin_client.get("/api/audit")

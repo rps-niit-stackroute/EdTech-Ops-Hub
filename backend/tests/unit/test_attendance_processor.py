@@ -2,6 +2,7 @@
 and tracker-append logic (Consolidated Report / Overall Attendance % / Login sheets)."""
 import io
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import openpyxl
@@ -17,7 +18,7 @@ from attendance_processor import (
     _match_fuzzy, _match_email, _find_email_column,
     match_participants, _find_name_column, _enrolled_rows, _find_subheader_row,
     _find_alert_fill, _header_is_merged, _fmt_minutes, process_attendance,
-    process_attendance_batch,
+    process_attendance_batch, process_feedback_only,
 )
 
 
@@ -185,6 +186,15 @@ class TestNorm:
 
     def test_none_returns_empty(self):
         assert _norm(None) == ""
+
+    def test_strips_comma_from_surname_first_names(self):
+        # "Arularasu, Geetha" must tokenise to {arularasu, geetha}, not
+        # {arularasu,  geetha} — the trailing comma otherwise defeats matching.
+        assert _norm("Arularasu, Geetha") == "arularasu geetha"
+        assert _norm("Arularasu, Geetha").split() == ["arularasu", "geetha"]
+
+    def test_strips_dots_from_initials(self):
+        assert _norm("P.Satheesh Kumar") == "p satheesh kumar"
 
 
 class TestMatchHelpers:
@@ -569,3 +579,139 @@ class TestProcessAttendance:
         assert summary["days"][0]["capped_by_schedule"] is True
         assert summary["days"][1]["session_minutes"] == 60.0  # 1h actual, under the 90 scheduled
         assert summary["days"][1]["capped_by_schedule"] is False
+
+
+def _teams_xlsx_with_email_and_upn():
+    """A Teams export shaped like the real Cognizant one: a real 'Email' column
+    followed by a 'Participant ID (UPN)' column that holds a numeric staff id,
+    and two participants whose display names are surname-first."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["Meeting Duration", "1h"])
+    ws.append(["Name", "First Join", "Last Leave", "In-Meeting Duration",
+               "Email", "Participant ID (UPN)"])
+    ws.append(["Arularasu, Geetha (Cognizant)", "9/04/26 10:00 AM", "9/04/26 11:00 AM",
+               "58m", "Geetha.Arularasu@corp.com", "379856@corp.com"])
+    ws.append(["Rajagopal, Gokul (Cognizant)", "9/04/26 10:00 AM", "9/04/26 11:00 AM",
+               "54m", "Gokul.Rajagopal@corp.com", "448731@corp.com"])
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+class TestCommaNameAndUpnColumnRegression:
+    """A roster entry written 'Surname, Firstname' whose attendee joined Teams as
+    'Surname, Firstname (Company)' was being marked Absent for every session —
+    two independent bugs had to both be fixed: (1) the email column mapper let a
+    'Participant ID (UPN)' column overwrite the real 'Email' column, so the email
+    fallback compared a real address against a numeric staff id; (2) _norm kept
+    the comma glued to the first token ('arularasu,'), defeating the name match."""
+
+    def test_email_column_wins_over_upn_column(self):
+        rows = _rows_from_csv(_teams_csv(
+            "Name,First Join,Last Leave,In-Meeting Duration,Email,Participant ID (UPN)\n"
+            "X,1,2,3,real@corp.com,12345@corp.com\n"))
+        _, cols = _find_participants_header(rows)
+        assert cols["email"] == 4  # the "Email" column, not "Participant ID (UPN)" at 5
+
+    def test_upn_column_still_used_when_there_is_no_email_column(self):
+        rows = _rows_from_csv(_teams_csv(
+            "Name,First Join,Last Leave,In-Meeting Duration,Participant ID (UPN)\n"
+            "X,1,2,3,12345@corp.com\n"))
+        _, cols = _find_participants_header(rows)
+        assert cols["email"] == 4  # falls back to UPN when that's all there is
+
+    def test_parse_captures_real_email_not_the_upn(self):
+        parsed = parse_teams_export(_teams_xlsx_with_email_and_upn(), "export.xlsx")
+        by_raw = {p["raw"]: p for p in parsed["participants"]}
+        assert by_raw["Arularasu, Geetha (Cognizant)"]["email"] == "Geetha.Arularasu@corp.com"
+        assert by_raw["Rajagopal, Gokul (Cognizant)"]["email"] == "Gokul.Rajagopal@corp.com"
+
+    def test_comma_format_enrolled_name_matches_on_name_alone(self):
+        # No emails supplied at all — the name match must carry it now that the
+        # comma is stripped before tokenising.
+        parsed = parse_teams_export(_teams_xlsx_with_email_and_upn(), "export.xlsx")
+        results, unmatched = match_participants(
+            ["Arularasu, Geetha", "Rajagopal, Gokul"], parsed["participants"],
+            parsed["session_minutes"], 50, parsed["max_minutes"])
+        assert results["Arularasu, Geetha"]["matched"] is True
+        assert results["Arularasu, Geetha"]["present"] is True
+        assert results["Rajagopal, Gokul"]["matched"] is True
+        assert results["Rajagopal, Gokul"]["present"] is True
+        assert unmatched == []
+
+    def test_comma_format_enrolled_name_matches_via_email_when_names_differ(self):
+        # Name path deliberately broken (Teams display name is a nickname); only
+        # the real Email column can tie them together — which it now can.
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["Meeting Duration", "1h"])
+        ws.append(["Name", "First Join", "Last Leave", "In-Meeting Duration",
+                   "Email", "Participant ID (UPN)"])
+        ws.append(["geeta (personal)", "9/04/26 10:00 AM", "9/04/26 11:00 AM",
+                   "58m", "Geetha.Arularasu@corp.com", "379856@corp.com"])
+        buf = io.BytesIO()
+        wb.save(buf)
+        parsed = parse_teams_export(buf.getvalue(), "export.xlsx")
+        results, _ = match_participants(
+            ["Arularasu, Geetha"], parsed["participants"],
+            parsed["session_minutes"], 50, parsed["max_minutes"],
+            enrolled_emails={"Arularasu, Geetha": "Geetha.Arularasu@corp.com"})
+        assert results["Arularasu, Geetha"]["matched"] is True
+
+
+class TestProcessFeedbackOnly:
+    def _tracker_with_feedback_sheet(self):
+        wb = openpyxl.Workbook()
+        wb.active.title = "Consolidated Report"
+        fb = wb.create_sheet("Feedback")
+        fb.append(["Sno", "Date", "Module Name", "Faculty", "Participant Name",
+                   "Please share your key takeaway", "Rating", "Any other feedback"])
+        buf = io.BytesIO()
+        wb.save(buf)
+        return buf.getvalue()
+
+    def _feedback_export(self):
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["Completion time", "Participant Name", "Key takeaway",
+                   "Rating scale", "Specific feedback", "Any other feedback"])
+        ws.append([datetime(2026, 9, 7, 12, 30), "Sonali Karche", "Learnt SLIs",
+                   "Excellent", "", "keep going"])
+        buf = io.BytesIO()
+        wb.save(buf)
+        return buf.getvalue()
+
+    def test_consolidates_feedback_with_no_attendance(self):
+        out_bytes, out_name, summary = process_feedback_only(
+            self._tracker_with_feedback_sheet(), "Tracker_1stSep.xlsx",
+            self._feedback_export(),
+            sessions_by_date={"2026-09-07": {"module_name": "SRE foundations", "faculty": "Ashish"}})
+        assert summary["feedback"]["added"] == 1
+        assert summary["feedback"]["sheet_found"] is True
+        # output filename re-dated to the latest feedback submission
+        assert out_name == "Tracker_7thSep.xlsx"
+
+        wb = openpyxl.load_workbook(io.BytesIO(out_bytes))
+        fb = wb["Feedback"]
+        assert fb.cell(row=2, column=5).value == "Sonali Karche"
+        assert fb.cell(row=2, column=3).value == "SRE foundations"
+        assert fb.cell(row=2, column=4).value == "Ashish"
+
+    def test_unmatched_when_schedule_has_no_entry_for_that_date(self):
+        _, _, summary = process_feedback_only(
+            self._tracker_with_feedback_sheet(), "Tracker.xlsx",
+            self._feedback_export(), sessions_by_date={})
+        assert summary["feedback"]["added"] == 0
+        assert summary["feedback"]["unmatched_rows"] == 1
+
+    def test_keeps_original_name_when_no_dated_submissions(self):
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["Completion time", "Participant Name", "Key takeaway"])
+        ws.append(["", "No Date Person", "something"])
+        buf = io.BytesIO()
+        wb.save(buf)
+        _, out_name, _ = process_feedback_only(
+            self._tracker_with_feedback_sheet(), "Tracker.xlsx", buf.getvalue(), {})
+        assert out_name == "Tracker.xlsx"

@@ -78,7 +78,13 @@ def _map_participant_column(col_map, ci, val):
         col_map["duration"] = ci
     elif "attentiveness" in val or "attention" in val:
         col_map["attentiveness"] = ci
-    elif "email" in val or "upn" in val:
+    elif "email" in val:
+        col_map["email"] = ci
+    elif "upn" in val and "email" not in col_map:
+        # A Teams export has both an "Email" and a "Participant ID (UPN)" column.
+        # For some tenants the UPN is a numeric staff id (e.g. 448731@corp.com),
+        # not a real address — so only fall back to it when there's no dedicated
+        # Email column, and never let it overwrite one that's already mapped.
         col_map["email"] = ci
 
 
@@ -199,7 +205,14 @@ def _parse_teams_datetime(s):
 
 # ----------------------------- Name matching -----------------------------
 def _norm(s):
-    return re.sub(r'\s+', ' ', str(s or "").lower()).strip()
+    """Lowercase, drop commas/dots, collapse whitespace. The comma matters:
+    a roster entry written surname-first ("Arularasu, Geetha") otherwise keeps
+    the comma glued to the first token ("arularasu,"), which then fails the
+    token-containment and fuzzy checks against the Teams name. Dots go too, so
+    initials like "P.Satheesh" tokenise cleanly. Applied to emails as well, but
+    symmetrically on both sides, so email matching is unaffected."""
+    s = re.sub(r'[,.]', ' ', str(s or "").lower())
+    return re.sub(r'\s+', ' ', s).strip()
 
 
 def _match_exact(en, p_norm, used):
@@ -800,4 +813,30 @@ def process_attendance_batch(tracker_bytes, tracker_name, sessions, threshold_pc
     latest_date = ordered[-1]["session_date_iso"]
     out_name = rename_with_new_date(tracker_name, latest_date)
     summary["output_filename"] = out_name
+    return out.getvalue(), out_name, summary
+
+
+def process_feedback_only(tracker_bytes, tracker_name, feedback_bytes, sessions_by_date=None):
+    """Consolidate just a feedback-form export into a tracker's Feedback sheet,
+    with no Teams/attendance processing at all — for when there's feedback to
+    fold in but no session attendance to compute (or it was already done on a
+    prior run). sessions_by_date ({iso_date: {module_name, faculty}}, from the
+    program's schedule) fills in each submission's date/module/mentor and dates
+    already in the sheet are skipped, exactly as in the batch flow.
+    Returns (output_bytes, output_filename, summary_dict)."""
+    wb = openpyxl.load_workbook(io.BytesIO(tracker_bytes))
+    feedback_rows = parse_feedback_export(feedback_bytes)
+    feedback = append_feedback_sheet(wb, feedback_rows, sessions_by_date or {})
+
+    out = io.BytesIO()
+    wb.save(out)
+    out.seek(0)
+
+    # Name the output after the latest feedback submission date, mirroring how the
+    # attendance flows re-date the filename; fall back to the original name if no
+    # submission carried a parseable timestamp.
+    dated = [r["dt"] for r in feedback_rows if r.get("dt") is not None]
+    out_name = rename_with_new_date(tracker_name, max(dated).date().isoformat()) if dated else tracker_name
+
+    summary = {"feedback": feedback, "output_filename": out_name}
     return out.getvalue(), out_name, summary

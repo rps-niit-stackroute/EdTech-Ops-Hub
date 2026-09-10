@@ -14,7 +14,9 @@ import io
 
 from db import programs_col, sessions_col, mentors_col, seed_if_empty, new_id, now_iso
 from excel_utils import time_to_minutes
-from attendance_processor import process_attendance, process_attendance_batch, parse_teams_export
+from attendance_processor import (
+    process_attendance, process_attendance_batch, process_feedback_only, parse_teams_export,
+)
 from schedule_parser import parse_schedule
 from sow_export import build_sow_excel, build_provision_excel
 import auth
@@ -1391,6 +1393,45 @@ async def attendance_update_batch(
     if feedback is not None:
         audit_detail += f", feedback={feedback.filename}"
     await audit_mod.log_action(user, "Attendance batch processed", audit_detail)
+
+    info_header = quote(json.dumps(summary))
+    return StreamingResponse(
+        io.BytesIO(out_bytes),
+        media_type=XLSX_MEDIA_TYPE,
+        headers={
+            "Content-Disposition": f'attachment; filename="{out_name}"',
+            "X-Process-Info": info_header,
+            "X-Output-Filename": quote(out_name),
+        },
+    )
+
+
+@api.post("/attendance/feedback-only", responses=_R400)
+async def attendance_feedback_only(
+    request: Request,
+    tracker: Annotated[UploadFile, File()],
+    feedback: Annotated[UploadFile, File()],
+    program_id: Annotated[str, Form()] = "",
+):
+    """Consolidate a feedback-form export into a tracker's Feedback sheet without
+    any Teams/attendance processing — for when there's only feedback to fold in."""
+    user = await auth.current_user_required(request)
+    if not program_id:
+        raise HTTPException(400, "Select a program so feedback can be matched against its schedule")
+
+    tracker_bytes = await tracker.read()
+    feedback_bytes = await feedback.read()
+    sessions_by_date = await _sessions_by_date_for_program(program_id)
+
+    try:
+        out_bytes, out_name, summary = process_feedback_only(
+            tracker_bytes, tracker.filename, feedback_bytes, sessions_by_date)
+    except Exception as e:
+        logger.exception("feedback-only consolidation failed")
+        raise HTTPException(400, f"Processing failed: {e}")
+
+    await audit_mod.log_action(user, "Feedback consolidated",
+                               f"file={tracker.filename}, feedback={feedback.filename}")
 
     info_header = quote(json.dumps(summary))
     return StreamingResponse(

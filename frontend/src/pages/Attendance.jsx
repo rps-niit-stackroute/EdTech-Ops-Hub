@@ -740,6 +740,157 @@ function BatchSessionTab() {
   );
 }
 
+function FeedbackOnlyTab() {
+  const [tracker, setTracker] = useState(null);
+  const [feedback, setFeedback] = useState(null);
+  const [programs, setPrograms] = useState([]);
+  const [programId, setProgramId] = useState("");
+  const [status, setStatus] = useState("idle"); // idle | loading | success | error
+  const [result, setResult] = useState(null);
+  const [errorMsg, setErrorMsg] = useState("");
+  const [blobUrl, setBlobUrl] = useState(null);
+
+  useEffect(() => {
+    api.get("/meta").then((r) => setPrograms(r.data.programs || [])).catch(() => {});
+  }, []);
+
+  const reset = () => {
+    setStatus("idle");
+    setResult(null);
+    setErrorMsg("");
+    setTracker(null);
+    setFeedback(null);
+    setProgramId("");
+    if (blobUrl) URL.revokeObjectURL(blobUrl);
+    setBlobUrl(null);
+  };
+
+  const canSubmit = tracker && feedback && programId;
+
+  const submit = async () => {
+    if (!canSubmit) {
+      toast.error("Upload a tracker and a feedback export, and select a program.");
+      return;
+    }
+    setStatus("loading");
+    setErrorMsg("");
+    const fd = new FormData();
+    fd.append("tracker", tracker);
+    fd.append("feedback", feedback);
+    fd.append("program_id", programId);
+    try {
+      const res = await api.post("/attendance/feedback-only", fd, { responseType: "blob" });
+      const info = JSON.parse(decodeURIComponent(res.headers["x-process-info"] || "%7B%7D"));
+      const fname = decodeURIComponent(res.headers["x-output-filename"] || "updated_tracker.xlsx");
+      const url = URL.createObjectURL(res.data);
+      setBlobUrl(url);
+      setResult({ ...info, fname });
+      setStatus("success");
+      toast.success("Feedback consolidated into the tracker.");
+    } catch (e) {
+      const msg = await extractErrorMessage(e, "Processing failed.");
+      setErrorMsg(msg);
+      setStatus("error");
+      toast.error(msg);
+    }
+  };
+
+  const downloadFile = () => downloadBlob(blobUrl, result?.fname);
+
+  return (
+    <div className="grid grid-cols-1 gap-6 lg:grid-cols-5">
+      <Card className="rounded-md border-slate-200 p-6 lg:col-span-3">
+        <div className="space-y-5">
+          <FileDrop id="fb-tracker-file" label="Existing Tracker Excel (.xlsx)" accept=".xlsx" file={tracker} onChange={setTracker} testid="feedback-tracker-input" />
+          <FileDrop id="fb-feedback-file" label="Feedback Export (.xlsx)" accept=".xlsx" file={feedback} onChange={setFeedback} testid="feedback-feedback-input" />
+
+          <div>
+            <Label className="label-caps">Program</Label>
+            <Select value={programId} onValueChange={setProgramId}>
+              <SelectTrigger className="mt-2" data-testid="feedback-program-select">
+                <SelectValue placeholder="Select the program this feedback belongs to" />
+              </SelectTrigger>
+              <SelectContent>
+                {programs.map((p) => <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}
+              </SelectContent>
+            </Select>
+            <p className="mt-1 text-[11px] text-slate-400">
+              Each submission's date, module and mentor are looked up from this program's schedule; dates
+              already in the Feedback sheet are skipped. No attendance is calculated here.
+            </p>
+          </div>
+
+          <Button
+            className="w-full bg-slate-900 hover:bg-slate-800"
+            onClick={submit}
+            disabled={status === "loading" || !canSubmit}
+            data-testid="feedback-process-btn"
+          >
+            {status === "loading" ? (
+              <><Loader2 className="mr-2 h-4 w-4 animate-spin" /> Consolidating feedback…</>
+            ) : (
+              <><MessageSquareText className="mr-2 h-4 w-4" /> Consolidate &amp; Download</>
+            )}
+          </Button>
+        </div>
+      </Card>
+
+      <div className="lg:col-span-2">
+        {status === "idle" && (
+          <Card className="flex h-full min-h-[260px] flex-col items-center justify-center rounded-md border-dashed border-slate-300 p-6 text-center">
+            <MessageSquareText className="mb-3 h-8 w-8 text-slate-300" />
+            <p className="text-sm text-slate-400">
+              Fold a feedback-form export into a tracker's Feedback sheet — no Teams attendance needed.
+            </p>
+          </Card>
+        )}
+
+        {status === "loading" && (
+          <Card className="flex h-full min-h-[260px] flex-col items-center justify-center rounded-md border-slate-200 p-6 text-center">
+            <Loader2 className="mb-3 h-8 w-8 animate-spin text-blue-500" />
+            <p className="text-sm text-slate-500">Matching submissions to the schedule & appending…</p>
+          </Card>
+        )}
+
+        {status === "success" && result && (
+          <Card className="rounded-md border-green-200 bg-white p-6" data-testid="feedback-success">
+            <div className="flex items-center gap-2 text-green-600">
+              <CheckCircle2 className="h-5 w-5" />
+              <span className="font-semibold">Feedback consolidated</span>
+            </div>
+
+            {result.feedback && (
+              <div className="mt-4" data-testid="feedback-only-summary">
+                <FeedbackSummary feedback={result.feedback} />
+              </div>
+            )}
+
+            <Button className="mt-5 w-full bg-green-600 hover:bg-green-700" onClick={downloadFile} data-testid="feedback-download-btn">
+              <Download className="mr-2 h-4 w-4" /> Download {result.fname}
+            </Button>
+            <Button variant="ghost" className="mt-3 w-full" onClick={reset} data-testid="feedback-reset-btn">
+              <RotateCcw className="mr-2 h-4 w-4" /> Process another
+            </Button>
+          </Card>
+        )}
+
+        {status === "error" && (
+          <Card className="rounded-md border-red-200 bg-red-50/50 p-6" data-testid="feedback-error">
+            <div className="flex items-center gap-2 text-red-600">
+              <XCircle className="h-5 w-5" />
+              <span className="font-semibold">Processing failed</span>
+            </div>
+            <p className="mt-2 text-sm text-red-600">{errorMsg}</p>
+            <Button variant="outline" className="mt-4 w-full" onClick={reset}>
+              <RotateCcw className="mr-2 h-4 w-4" /> Try again
+            </Button>
+          </Card>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export default function Attendance() {
   return (
     <div data-testid="attendance-page">
@@ -754,9 +905,11 @@ export default function Attendance() {
         <TabsList className="mb-6" data-testid="attendance-tabs">
           <TabsTrigger value="single" data-testid="attendance-tab-single">Single Session</TabsTrigger>
           <TabsTrigger value="batch" data-testid="attendance-tab-batch">Consolidate Multiple Days</TabsTrigger>
+          <TabsTrigger value="feedback" data-testid="attendance-tab-feedback">Feedback Only</TabsTrigger>
         </TabsList>
         <TabsContent value="single"><SingleSessionTab /></TabsContent>
         <TabsContent value="batch"><BatchSessionTab /></TabsContent>
+        <TabsContent value="feedback"><FeedbackOnlyTab /></TabsContent>
       </Tabs>
     </div>
   );
