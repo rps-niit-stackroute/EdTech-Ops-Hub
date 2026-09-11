@@ -181,6 +181,21 @@ def _schedule_xlsx_bytes(mentor_name="Schedule_Mentor"):
     return buf.getvalue()
 
 
+def _two_row_split_header_schedule_xlsx_bytes(mentor_name="Schedule_Mentor"):
+    """Shaped like the real "CTS Advanced AI-Enabled SRE Schedule" template that
+    used to import zero sessions: header split across two rows, date column
+    labelled "Day" rather than "Date"."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.append(["Sl No", "Phase", "Topic", "Module", None, None, None, None])
+    ws.append(["", "", "", "", "VILT", "Day", "Day", "Time", "Mentor"])
+    ws.append(["1", "Phase 1", "SRE Core", "SRE foundations", "3",
+              "2026-08-01", "2026-08-01", "9:00 AM to 12:00 PM IST", mentor_name])
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
 class TestScheduleUploadAndBulkCommit:
     def test_upload_schedule_returns_clean_rows(self, admin_client, new_program):
         files = {"file": ("schedule.xlsx", _schedule_xlsx_bytes(), XLSX_CT)}
@@ -189,6 +204,18 @@ class TestScheduleUploadAndBulkCommit:
         d = r.json()
         assert len(d["clean"]) == 1
         assert d["conflicts"] == []
+
+    def test_upload_schedule_with_two_row_split_header_and_bare_day_column(self, admin_client, new_program):
+        files = {"file": ("schedule.xlsx", _two_row_split_header_schedule_xlsx_bytes(), XLSX_CT)}
+        r = admin_client.post(f"/api/programs/{new_program['id']}/schedule", files=files)
+        assert r.status_code == 200, r.text
+        d = r.json()
+        assert len(d["clean"]) == 1
+        row = d["clean"][0]
+        assert row["date"] == "2026-08-01"
+        assert row["start_time"] == "09:00"
+        assert row["end_time"] == "12:00"
+        assert row["mentor_name"] == "Schedule_Mentor"
 
     def test_upload_schedule_missing_program_404(self, admin_client):
         files = {"file": ("schedule.xlsx", _schedule_xlsx_bytes(), XLSX_CT)}

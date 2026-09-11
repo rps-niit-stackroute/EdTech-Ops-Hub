@@ -9,7 +9,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from schedule_parser import (
-    _cell_str, _find_header_row, _find_col, _find_columns, _cell,
+    _cell_str, _find_header_row, _find_col, _find_columns, _find_date_col, _cell,
+    _row_has_date, _header_block, _merged_header,
     _parse_start_end, _parse_duration, _parse_mentors, parse_schedule,
 )
 
@@ -52,6 +53,94 @@ class TestFindHeaderRow:
         rows = [["filler"] for _ in range(20)]
         rows[16] = ["Date", "Session Time"]
         assert _find_header_row(rows) == 0
+
+    def test_bare_day_header_counts_as_date_like(self):
+        # Some templates label the date column "Day" instead of "Date".
+        rows = [["Sl No", "Module"], ["", "", "Day", "Time"], ["1", "2026-05-22", "10:00"]]
+        assert _find_header_row(rows) == 1
+
+    def test_day_of_week_column_does_not_count_as_date_like(self):
+        # "day" must match a whole cell, not any header containing the substring
+        # — a "Day of Week" column alongside a real Date column must not confuse
+        # the detector into stopping one row early.
+        rows = [["Day of Week", "Duration"], ["Date", "Topic"], ["2026-05-22", "Intro"]]
+        assert _find_header_row(rows) == 1
+
+
+class TestRowHasDate:
+    def test_true_when_any_cell_parses_as_a_date(self):
+        assert _row_has_date(["Reserve Slot", "", "2026-05-22", ""]) is True
+
+    def test_false_for_label_only_row(self):
+        assert _row_has_date(["VILT", "Day", "Time", "Mentor"]) is False
+
+    def test_false_for_none_or_empty_row(self):
+        assert _row_has_date(None) is False
+        assert _row_has_date([]) is False
+
+
+class TestHeaderBlock:
+    def test_expands_backward_into_a_non_data_label_row(self):
+        # "Module" sits one row above the "Day/Time/Mentor" sub-header it belongs to.
+        rows = [
+            ["Sl No", "Phase", "Topic", "Module", None, None, None],
+            ["", "", "", "", "VILT", "Day", "Time", "Mentor"],
+            ["0", "", "", "Kickoff", "1", "2026-09-04", "TBC", "Team"],
+        ]
+        assert _header_block(rows, 1) == (0, 2)
+
+    def test_does_not_expand_into_the_first_data_row(self):
+        rows = [
+            ["Date", "Start Time", "End Time", "Topic", "Mentor"],
+            ["2026-05-22", "10:00 AM", "11:30 AM", "Intro", "John"],
+        ]
+        assert _header_block(rows, 0) == (0, 1)
+
+    def test_expands_backward_into_a_title_row_when_that_row_has_no_date(self):
+        # This is expected and harmless on its own — _merged_header (tested
+        # below) is what keeps a title row's text from clobbering the real
+        # header, since the anchor row's own values always win.
+        rows = [
+            ["Program: XYZ Batch 1"],
+            ["Date", "Start Time", "End Time", "Topic", "Mentor"],
+            ["2026-05-22", "10:00 AM", "11:30 AM", "Intro", "John"],
+        ]
+        assert _header_block(rows, 1) == (0, 2)
+
+
+class TestMergedHeader:
+    def test_split_header_columns_all_get_filled_in(self):
+        rows = [
+            ["Sl No", "Phase", "Topic", "Module", None, None, None, None],
+            ["", "", "", "", "VILT", "Day", "Day", "Time", "Mentor"],
+        ]
+        header = _merged_header(rows, 1, 0, 2)
+        assert header == ["sl no", "phase", "topic", "module", "vilt", "day", "day", "time", "mentor"]
+
+    def test_anchor_row_values_are_never_overwritten_by_a_neighbour(self):
+        # A title row above a normal, fully-populated header must not leak its
+        # text into any column — the anchor (the real header row) always wins.
+        rows = [
+            ["Program: XYZ Batch 1 Full Schedule"],
+            ["Date", "Start Time", "End Time", "Topic", "Mentor"],
+        ]
+        header = _merged_header(rows, 1, 0, 2)
+        assert header == ["date", "start time", "end time", "topic", "mentor"]
+
+    def test_single_row_block_returns_that_row_unchanged(self):
+        rows = [["Date", "Topic"]]
+        assert _merged_header(rows, 0, 0, 1) == ["date", "topic"]
+
+
+class TestFindDateCol:
+    def test_prefers_a_literal_date_column(self):
+        assert _find_date_col(["day", "date"]) == 1
+
+    def test_falls_back_to_bare_day_column(self):
+        assert _find_date_col(["sl no", "day", "time"]) == 1
+
+    def test_day_of_week_is_not_mistaken_for_the_date_column(self):
+        assert _find_date_col(["day of week", "topic"]) is None
 
 
 class TestFindCol:
@@ -235,3 +324,41 @@ class TestParseSchedule:
         ]
         sessions = parse_schedule(_wb_bytes(rows))
         assert sessions[0]["duration"] == 1.5
+
+    def test_two_row_split_header_with_bare_day_column(self):
+        # Reproduces the real "CTS Advanced AI-Enabled SRE Schedule" template:
+        # Sl No/Phase/Topic/Module on one row, VILT/Day/Day/Time/Mentor on the
+        # next — this used to parse zero sessions because no single row had
+        # both a date-like column and a topic-like column, and the date column
+        # is labelled "Day" rather than "Date".
+        rows = [
+            ["Sl No", "Phase", "Topic", "Module", None, None, None, None],
+            ["", "", "", "", "VILT", "Day", "Day", "Time", "Mentor"],
+            ["0", "", "", "Program kick-off", "1", "2026-09-04", "2026-09-04", "TBC", "CTS+NIIT Team"],
+            ["1", "Phase 1", "SRE Core", "SRE foundations", "3", "2026-09-07", "2026-09-07",
+             "9:00 AM to 12:00 PM IST", "Ashish"],
+        ]
+        sessions = parse_schedule(_wb_bytes(rows))
+        assert len(sessions) == 2
+        assert sessions[0]["date"] == "2026-09-04"
+        assert sessions[0]["mentor_name"] == "CTS+NIIT Team"
+        assert sessions[1]["date"] == "2026-09-07"
+        assert sessions[1]["start_time"] == "09:00"
+        assert sessions[1]["end_time"] == "12:00"
+        assert sessions[1]["topic"] == "SRE Core"
+        assert sessions[1]["mentor_name"] == "Ashish"
+
+    def test_title_row_above_a_normal_single_row_header_still_works(self):
+        # Regression guard: a title/metadata row directly above an otherwise
+        # complete header must not have its text leak into any column — the
+        # header row's own (fully populated) values must win outright.
+        rows = [
+            ["Program: XYZ Batch 1 Full Schedule"],
+            ["Date", "Start Time", "End Time", "Topic", "Mentor"],
+            ["2026-05-22", "10:00 AM", "11:30 AM", "Intro", "John"],
+        ]
+        sessions = parse_schedule(_wb_bytes(rows))
+        assert len(sessions) == 1
+        assert sessions[0]["date"] == "2026-05-22"
+        assert sessions[0]["topic"] == "Intro"
+        assert sessions[0]["mentor_name"] == "John"

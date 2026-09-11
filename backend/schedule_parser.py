@@ -11,14 +11,61 @@ def _cell_str(c):
 
 
 def _find_header_row(rows):
-    """Search the first 15 rows for one containing 'date' plus a schedule-related column."""
+    """Search the first 15 rows for one containing 'date' (or the bare cell 'day',
+    used as a stand-in for it in some templates — checked as a whole-cell match,
+    not a substring, so an unrelated 'Day of Week' column never counts) plus a
+    schedule-related column."""
     for i, r in enumerate(rows[:15]):
         low = [_cell_str(c).lower() for c in r]
-        if any("date" == x or "date" in x for x in low) and any(
+        if any(x == "date" or "date" in x or x == "day" for x in low) and any(
             ("time" in x or "start" in x or "session" in x or "topic" in x or "module" in x) for x in low
         ):
             return i
     return 0
+
+
+def _row_has_date(r):
+    """Whether any cell in this row parses as a real date — the signal that it's
+    a data row rather than another slice of a multi-row header, regardless of
+    which column the date ends up living in once the header is known."""
+    return bool(r) and any(parse_date_flexible(c) for c in r)
+
+
+def _header_block(rows, anchor_idx):
+    """Some templates smear one logical header across the row right before or
+    right after the detected anchor row — e.g. a 'Module' category label sitting
+    a row above the 'Day / Time / Mentor' sub-header it actually belongs to.
+    Pull in either neighbour, but only if it doesn't itself look like the first
+    data row. Returns (start, end) — end exclusive — of the header block."""
+    start = anchor_idx
+    if start > 0 and rows[start - 1] is not None and not _row_has_date(rows[start - 1]):
+        start -= 1
+    end = anchor_idx + 1
+    if end < len(rows) and rows[end] is not None and not _row_has_date(rows[end]):
+        end += 1
+    return start, end
+
+
+def _merged_header(rows, anchor_idx, start, end):
+    """One header row, built from the block found by _header_block. The anchor
+    row's own values always win; a neighbour row only fills in columns the
+    anchor left blank — so a single-row header with an unrelated title row
+    above it (common, and already working) is never overwritten by that title
+    text, while a genuinely split header (this fix's actual target) still gets
+    every column filled in from whichever row carries it."""
+    anchor = rows[anchor_idx] or ()
+    neighbours = [rows[i] for i in range(start, end) if i != anchor_idx and rows[i] is not None]
+    ncols = max([len(anchor)] + [len(r) for r in neighbours], default=0)
+    header = []
+    for ci in range(ncols):
+        label = _cell_str(anchor[ci]) if ci < len(anchor) else ""
+        if not label:
+            for r in neighbours:
+                if ci < len(r) and _cell_str(r[ci]):
+                    label = _cell_str(r[ci])
+                    break
+        header.append(label.lower())
+    return header
 
 
 def _find_col(header, *keys):
@@ -29,9 +76,22 @@ def _find_col(header, *keys):
     return None
 
 
+def _find_date_col(header):
+    """The date column is almost always labelled 'Date'; a few templates use a
+    bare 'Day' instead — matched as a whole cell, never a substring, so an
+    unrelated 'Day of Week'/'Weekday' column is never mistaken for it."""
+    col = _find_col(header, "date")
+    if col is not None:
+        return col
+    for ci, h in enumerate(header):
+        if h.strip() == "day":
+            return ci
+    return None
+
+
 def _find_columns(header):
     return {
-        "date": _find_col(header, "date"),
+        "date": _find_date_col(header),
         "start": _find_col(header, "start"),
         "end": _find_col(header, "end"),
         "time": _find_col(header, "session time", "time"),
@@ -98,11 +158,12 @@ def parse_schedule(file_bytes):
         return []
 
     header_idx = _find_header_row(rows)
-    header = [_cell_str(c).lower() for c in rows[header_idx]]
+    block_start, block_end = _header_block(rows, header_idx)
+    header = _merged_header(rows, header_idx, block_start, block_end)
     cols = _find_columns(header)
 
     sessions = []
-    for r in rows[header_idx + 1:]:
+    for r in rows[block_end:]:
         if r is None:
             continue
         date_iso = parse_date_flexible(_cell(r, cols["date"]))
