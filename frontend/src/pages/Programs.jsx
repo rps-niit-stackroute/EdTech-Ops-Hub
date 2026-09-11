@@ -367,6 +367,11 @@ function EditDrawer({ programId, open, onOpenChange, onChanged, mentors }) {
       });
       toast.success("Session saved.");
       onChanged();
+      // Re-fetch rather than patch local state in place — editing a session's
+      // date/time only updates it where it already sits in the list, so a
+      // session moved earlier or later needs a reload to land back in the
+      // server's date-sorted order instead of staying wherever it was.
+      load();
     } catch (e) {
       toast.error(e.response?.data?.detail || "Could not save session.");
     }
@@ -389,13 +394,15 @@ function EditDrawer({ programId, open, onOpenChange, onChanged, mentors }) {
   };
   const addSession = async () => {
     try {
-      const r = await api.post(`/sessions`, {
+      await api.post(`/sessions`, {
         program_id: programId, date: new Date().toISOString().slice(0, 10),
         start_time: "10:00", end_time: "12:00", topic: "New Session",
         mentor_name: detail?.mentors?.[0] || "",
       });
-      setDetail((d) => ({ ...d, sessions: [...d.sessions, r.data] }));
       onChanged();
+      // Appending it to the local list would drop it at the bottom regardless
+      // of its date — reload so it lands in the server's date-sorted order.
+      load();
     } catch (e) {
       toast.error(e.response?.data?.detail || "Could not add session (mentor conflict).");
     }

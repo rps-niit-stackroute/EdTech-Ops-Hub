@@ -224,6 +224,71 @@ describe("Programs — Programs tab", () => {
     await waitFor(() => expect(api.post).toHaveBeenCalledWith("/sessions", expect.objectContaining({ program_id: "p1" })));
   });
 
+  test("adding a session reloads the drawer instead of appending locally out of order", async () => {
+    mockDefaultApi();
+    const EARLY = { id: "s-early", date: "2026-05-01", start_time: "09:00", end_time: "10:00", topic: "Early", mentor_name: "Mentor A" };
+    const NEW_SESSION = { id: "s-new", date: "2026-05-10", start_time: "10:00", end_time: "12:00", topic: "New Session", mentor_name: "Mentor A" };
+    let programGetCalls = 0;
+    api.get.mockImplementation((url) => {
+      if (url === "/programs") return Promise.resolve({ data: [PROGRAM] });
+      if (url === "/meta") return Promise.resolve({ data: { mentors: ["Mentor A"], programs: [], team_members: [] } });
+      if (url === "/programs/p1") {
+        programGetCalls += 1;
+        // Server always returns sessions date-sorted — after the add, the new
+        // session must appear in its sorted slot, not appended at the end.
+        const sessions = programGetCalls === 1 ? [EARLY] : [EARLY, NEW_SESSION];
+        return Promise.resolve({ data: { ...PROGRAM, sessions } });
+      }
+      return Promise.reject(new Error("unexpected " + url));
+    });
+    api.post.mockImplementation((url) => {
+      if (url === "/availability/check") return Promise.resolve({ data: { available: true, conflicts: [] } });
+      if (url === "/sessions") return Promise.resolve({ data: NEW_SESSION });
+      return Promise.reject(new Error("unexpected " + url));
+    });
+    const user = userEvent.setup();
+    await openProgramsTab();
+    await user.click(screen.getByTestId("edit-program-btn"));
+    const drawer = await screen.findByTestId("program-edit-drawer");
+    await waitFor(() => expect(within(drawer).getAllByTestId("session-row")).toHaveLength(1));
+
+    await user.click(within(drawer).getByTestId("add-session-btn"));
+    await waitFor(() => expect(programGetCalls).toBeGreaterThanOrEqual(2));
+    await waitFor(() => expect(within(drawer).getAllByTestId("session-row")).toHaveLength(2));
+    expect(screen.getByDisplayValue("2026-05-10")).toBeInTheDocument();
+  });
+
+  test("saving an edited session's date reloads so it lands in sorted position", async () => {
+    mockDefaultApi();
+    const A = { id: "s-a", date: "2026-05-01", start_time: "09:00", end_time: "10:00", topic: "A", mentor_name: "Mentor A" };
+    const B_ORIGINAL = { id: "s-b", date: "2026-05-02", start_time: "09:00", end_time: "10:00", topic: "B", mentor_name: "Mentor A" };
+    const B_MOVED = { ...B_ORIGINAL, date: "2026-05-15" };
+    let programGetCalls = 0;
+    api.get.mockImplementation((url) => {
+      if (url === "/programs") return Promise.resolve({ data: [PROGRAM] });
+      if (url === "/meta") return Promise.resolve({ data: { mentors: ["Mentor A"], programs: [], team_members: [] } });
+      if (url === "/programs/p1") {
+        programGetCalls += 1;
+        // After the edit, the server re-sorts B to after A regardless — here B
+        // simply moved later but still sorts second; the point under test is
+        // that the drawer reflects this fresh fetch, not a stale local splice.
+        return Promise.resolve({ data: { ...PROGRAM, sessions: [A, programGetCalls === 1 ? B_ORIGINAL : B_MOVED] } });
+      }
+      return Promise.reject(new Error("unexpected " + url));
+    });
+    api.put.mockResolvedValue({});
+    const user = userEvent.setup();
+    await openProgramsTab();
+    await user.click(screen.getByTestId("edit-program-btn"));
+    const drawer = await screen.findByTestId("program-edit-drawer");
+    await waitFor(() => expect(within(drawer).getAllByTestId("session-row")).toHaveLength(2));
+
+    const rows = within(drawer).getAllByTestId("session-row");
+    await user.click(within(rows[1]).getByTestId("save-session-btn"));
+    await waitFor(() => expect(programGetCalls).toBeGreaterThanOrEqual(2));
+    await waitFor(() => expect(screen.getByDisplayValue("2026-05-15")).toBeInTheDocument());
+  });
+
   test("cancelling a session calls the status endpoint and shows the cancelled badge", async () => {
     mockDefaultApi();
     const SESSION = { id: "s1", date: "2026-05-22", start_time: "10:00", end_time: "12:00", topic: "Intro", mentor_name: "Mentor A" };
