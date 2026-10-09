@@ -324,6 +324,20 @@ function SingleSessionTab() {
               </div>
             )}
 
+            {result.needs_review?.length > 0 && (
+              <div className="mt-3 rounded-md border border-blue-200 bg-blue-50 p-3" data-testid="attendance-needs-review">
+                <div className="flex items-center gap-1.5 text-blue-800">
+                  <AlertTriangle className="h-4 w-4" />
+                  <span className="text-xs font-semibold">
+                    {result.needs_review.length} marked absent — same first name as someone in the recording, please confirm
+                  </span>
+                </div>
+                <ul className="mt-1.5 space-y-0.5 text-xs text-blue-800">
+                  {result.needs_review.map((r) => <li key={r.name}>• {r.name} <span className="text-blue-500">(Teams: {r.candidate})</span></li>)}
+                </ul>
+              </div>
+            )}
+
             {result.unmatched?.length > 0 && (
               <div className="mt-3 rounded-md border border-amber-200 bg-amber-50 p-3" data-testid="attendance-warnings">
                 <div className="flex items-center gap-1.5 text-amber-700">
@@ -696,6 +710,12 @@ function BatchSessionTab() {
                   {d.unmatched?.length > 0 && (
                     <p className="mt-2 text-xs text-amber-700">
                       {d.unmatched.length} unmatched name(s) in this file.
+                    </p>
+                  )}
+                  {d.needs_review?.length > 0 && (
+                    <p className="mt-2 text-xs text-blue-700" data-testid="batch-day-needs-review">
+                      {d.needs_review.length} marked absent but share a first name with a Teams participant — worth confirming:{" "}
+                      {d.needs_review.map((r) => r.name).join(", ")}.
                     </p>
                   )}
                   {d.capped_by_schedule && (

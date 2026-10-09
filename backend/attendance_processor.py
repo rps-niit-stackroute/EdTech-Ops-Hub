@@ -233,11 +233,33 @@ def _match_partial(en_parts, p_norm, used):
     return None, None
 
 
-def _match_first_name(en_parts, p_norm, used):
+# Email domains whose owners are on the delivery/facilitator side, never learners —
+# the organizer, presenters and support staff of a session show up in the same
+# Teams export as the learners and must never be matched against the roster.
+FACILITATOR_EMAIL_MARKERS = ("niit", "stackroute")
+
+
+def _is_facilitator_email(email):
+    """True when this email's domain marks the person as NIIT / StackRoute staff."""
+    email = str(email or "").strip().lower()
+    if "@" not in email:
+        return False
+    domain = email.rsplit("@", 1)[1]
+    return any(marker in domain for marker in FACILITATOR_EMAIL_MARKERS)
+
+
+def _email_conflicts(en_email, p):
+    """True when both sides recorded an email and they differ — hard evidence these
+    are two different people, which a loose name heuristic must never override."""
+    p_email = _norm(p.get("email", ""))
+    return bool(en_email) and bool(p_email) and _norm(en_email) != p_email
+
+
+def _match_first_name(en_parts, p_norm, used, en_email=""):
     if not en_parts:
         return None, None
     for i, (pn, p) in enumerate(p_norm):
-        if i in used:
+        if i in used or _email_conflicts(en_email, p):
             continue
         if en_parts[0] and en_parts[0] in pn.split():
             return p, i
@@ -252,12 +274,13 @@ def _match_first_name(en_parts, p_norm, used):
 FUZZY_MATCH_THRESHOLD = 0.86
 
 
-def _match_fuzzy(en, p_norm, used):
+def _match_fuzzy(en, p_norm, used, en_email=""):
     """Best whole-name similarity match above FUZZY_MATCH_THRESHOLD, or None.
-    Catches typos and reordered names that share no exact token with _match_partial."""
+    Catches typos and reordered names that share no exact token with _match_partial.
+    A participant whose email contradicts the enrolled email is never a candidate."""
     best_p, best_i, best_score = None, None, 0.0
     for i, (pn, p) in enumerate(p_norm):
-        if i in used or not pn:
+        if i in used or not pn or _email_conflicts(en_email, p):
             continue
         score = difflib.SequenceMatcher(None, en, pn).ratio()
         if score > best_score:
@@ -284,9 +307,12 @@ def _match_email(en_email, participants_by_email, used):
 
 def _match_one_enrolled(en, en_parts, en_email, p_norm, participants_by_email, used):
     """Returns (match, used_i, uncertain) trying, in order: exact name -> partial
-    name (token containment) -> email -> fuzzy name similarity -> first-name-only.
-    Email is checked before fuzzy/first-name since a matching email is a far more
-    reliable identity signal than a loose name heuristic."""
+    name (token containment) -> email -> fuzzy name similarity. Email is checked
+    before fuzzy since a matching email is a far more reliable identity signal than
+    a loose name heuristic — and a *contradicting* email rules a candidate out of
+    the fuzzy tier entirely. A first-name-only resemblance is deliberately NOT a
+    match any more (see _review_candidate): sharing a first name with someone else
+    in the room is not evidence of attendance."""
     match, used_i = _match_exact(en, p_norm, used)
     if match is not None:
         return match, used_i, False
@@ -296,13 +322,17 @@ def _match_one_enrolled(en, en_parts, en_email, p_norm, participants_by_email, u
     match, used_i = _match_email(en_email, participants_by_email, used)
     if match is not None:
         return match, used_i, False
-    match, used_i = _match_fuzzy(en, p_norm, used)
-    if match is not None:
-        return match, used_i, True
-    match, used_i = _match_first_name(en_parts, p_norm, used)
+    match, used_i = _match_fuzzy(en, p_norm, used, en_email)
     if match is not None:
         return match, used_i, True
     return None, None, False
+
+
+def _review_candidate(en_parts, en_email, p_norm, used):
+    """A participant sharing only the first name with this enrolled person (and not
+    contradicted by email) — surfaced for a human to confirm, never counted as present."""
+    match, _ = _match_first_name(en_parts, p_norm, used, en_email)
+    return match["raw"] if match is not None else None
 
 
 def _result_for_match(match, session_minutes, threshold_pct, max_minutes, uncertain):
@@ -322,13 +352,23 @@ def _result_for_match(match, session_minutes, threshold_pct, max_minutes, uncert
 def match_participants(enrolled_names, participants, session_minutes, threshold_pct,
                        max_minutes=0.0, enrolled_emails=None):
     """Returns (results_by_enrolled, unmatched_participants).
-    results_by_enrolled[name] = {present, attentiveness, matched, uncertain}
+    results_by_enrolled[name] = {present, attentiveness, matched, uncertain, review}
+    (review = the Teams name that only shares a first name, for a human to confirm)
     enrolled_emails: optional {enrolled_name: email}, from an email column in the
-    consolidated report, used as a matching fallback when name-matching fails."""
+    consolidated report, used as a matching fallback when name-matching fails.
+    Participants on an @niit / @stackroute address are facilitators, not learners,
+    and are left out of matching entirely (unless that exact address is itself on
+    the roster, i.e. a staff member who really is enrolled)."""
     enrolled_emails = enrolled_emails or {}
+    roster_emails = {_norm(e) for e in enrolled_emails.values() if e}
     results = {}
-    used = set()
     p_norm = [(_norm(p["name"]), p) for p in participants]
+    # `used` also holds facilitator indices so no tier can ever pick them.
+    facilitators = {
+        i for i, p in enumerate(participants)
+        if _is_facilitator_email(p.get("email", "")) and _norm(p.get("email", "")) not in roster_emails
+    }
+    used = set(facilitators)
     participants_by_email = {}
     for i, p in enumerate(participants):
         em = _norm(p.get("email", ""))
@@ -347,7 +387,8 @@ def match_participants(enrolled_names, participants, session_minutes, threshold_
         else:
             # Absent participant -> 0 (matches existing sheet's absent format)
             results[enrolled] = {"present": False, "attentiveness": 0.0,
-                                 "matched": False, "uncertain": False, "minutes": 0}
+                                 "matched": False, "uncertain": False, "minutes": 0,
+                                 "review": _review_candidate(en_parts, en_email, p_norm, used)}
 
     unmatched = [p["raw"] for i, (pn, p) in enumerate(p_norm) if i not in used]
     return results, unmatched
@@ -735,6 +776,10 @@ def _process_one_session(wb, teams_bytes, teams_name, session_name, session_date
     return {
         "unmatched": unmatched,
         "uncertain": [n for n, r in results.items() if r.get("uncertain")],
+        # Enrolled people counted ABSENT whose first name matches someone in the
+        # recording — not credited, but worth a human glance in case it's really them.
+        "needs_review": [{"name": n, "candidate": r["review"]}
+                         for n, r in results.items() if r.get("review")],
         "total_participants": len(participants),
         "matched": sum(1 for r in results.values() if r.get("matched")),
         "present": present_count,

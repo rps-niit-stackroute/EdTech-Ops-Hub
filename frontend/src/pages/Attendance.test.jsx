@@ -431,3 +431,44 @@ describe("Attendance — Feedback Only", () => {
     expect(screen.getByText("Bad feedback file")).toBeInTheDocument();
   });
 });
+
+describe("Attendance — needs-review list", () => {
+  test("single session shows enrolled people held back for a first-name-only resemblance", async () => {
+    api.post.mockImplementation((url) => {
+      if (url === "/attendance/detect-date") return Promise.resolve({ data: { session_date: "2026-10-07" } });
+      if (url === "/attendance/update") {
+        return Promise.resolve(blobResponse({
+          enrolled: 2, present: 1, absent: 1, matched: 1, session_minutes: 195, absent_names: ["Shubham Gangurde"],
+          needs_review: [{ name: "Shubham Gangurde", candidate: "Some Other Shubham" }],
+        }));
+      }
+      return Promise.reject(new Error("unexpected " + url));
+    });
+    const user = userEvent.setup();
+    render(<Attendance />);
+    await user.upload(screen.getByTestId("attendance-tracker-input"), xlsxFile());
+    await user.upload(screen.getByTestId("attendance-teams-input"), csvFile());
+    await waitFor(() => expect(screen.getByTestId("attendance-session-date")).toHaveValue("2026-10-07"));
+    await user.type(screen.getByTestId("attendance-session-name"), "Session");
+    await user.click(screen.getByTestId("attendance-process-btn"));
+    const box = await screen.findByTestId("attendance-needs-review");
+    expect(box).toHaveTextContent("Shubham Gangurde");
+    expect(box).toHaveTextContent("Some Other Shubham");
+  });
+
+  test("no needs-review box when nothing was held back", async () => {
+    api.post.mockImplementation((url) => {
+      if (url === "/attendance/detect-date") return Promise.resolve({ data: { session_date: "2026-10-07" } });
+      return Promise.resolve(blobResponse({ enrolled: 1, present: 1, absent: 0, matched: 1, session_minutes: 60, needs_review: [] }));
+    });
+    const user = userEvent.setup();
+    render(<Attendance />);
+    await user.upload(screen.getByTestId("attendance-tracker-input"), xlsxFile());
+    await user.upload(screen.getByTestId("attendance-teams-input"), csvFile());
+    await waitFor(() => expect(screen.getByTestId("attendance-session-date")).toHaveValue("2026-10-07"));
+    await user.type(screen.getByTestId("attendance-session-name"), "Session");
+    await user.click(screen.getByTestId("attendance-process-btn"));
+    await screen.findByTestId("attendance-success");
+    expect(screen.queryByTestId("attendance-needs-review")).not.toBeInTheDocument();
+  });
+});

@@ -15,7 +15,7 @@ from attendance_processor import (
     _decode_bytes, _rows_from_csv, _find_session_minutes, _find_participants_header,
     _parse_participant_rows, parse_teams_export, _detect_session_date,
     _parse_teams_datetime, _norm, _match_exact, _match_partial, _match_first_name,
-    _match_fuzzy, _match_email, _find_email_column,
+    _match_fuzzy, _match_email, _find_email_column, _is_facilitator_email, _email_conflicts,
     match_participants, _find_name_column, _enrolled_rows, _find_subheader_row,
     _find_alert_fill, _header_is_merged, _fmt_minutes, process_attendance,
     process_attendance_batch, process_feedback_only,
@@ -246,18 +246,22 @@ class TestMatchParticipants:
     def test_no_match_marked_not_matched(self):
         results, _ = match_participants(["Ghost"], [], 90.0, 75, 0.0)
         assert results["Ghost"] == {"present": False, "attentiveness": 0.0,
-                                    "matched": False, "uncertain": False, "minutes": 0}
+                                    "matched": False, "uncertain": False, "minutes": 0, "review": None}
 
     def test_unmatched_participants_listed(self):
         participants = [{"name": "Extra Guest", "raw": "Extra Guest", "minutes": 10.0}]
         _, unmatched = match_participants([], participants, 90.0, 75, 10.0)
         assert unmatched == ["Extra Guest"]
 
-    def test_first_name_only_match_is_uncertain(self):
+    def test_first_name_only_is_flagged_for_review_never_counted_present(self):
+        # Sharing a first name with someone in the room is not evidence of attendance.
         participants = [{"name": "John Smith", "raw": "John Smith", "minutes": 90.0}]
-        results, _ = match_participants(["John Doe"], participants, 90.0, 75, 90.0)
-        assert results["John Doe"]["matched"] is True
-        assert results["John Doe"]["uncertain"] is True
+        results, unmatched = match_participants(["John Doe"], participants, 90.0, 75, 90.0)
+        assert results["John Doe"]["matched"] is False
+        assert results["John Doe"]["present"] is False
+        assert results["John Doe"]["attentiveness"] == 0.0
+        assert results["John Doe"]["review"] == "John Smith"
+        assert unmatched == ["John Smith"]
 
     def test_email_match_when_name_shares_no_tokens(self):
         # Teams display name is a personal nickname with zero overlap with the
@@ -715,3 +719,105 @@ class TestProcessFeedbackOnly:
         _, out_name, _ = process_feedback_only(
             self._tracker_with_feedback_sheet(), "Tracker.xlsx", buf.getvalue(), {})
         assert out_name == "Tracker.xlsx"
+
+
+class TestFacilitatorAndFirstNameFalsePresent:
+    """Roster 'Shubham Gangurde' was marked Present at 100% for sessions he never
+    joined, because the NIIT organizer 'Shubham Durgadas Undekar' (in the room for
+    the whole session) matched him on first name alone — and the roster/Teams
+    emails, which plainly differ, were never allowed to say no."""
+
+    ORGANIZER = {"name": "Shubham Durgadas Undekar", "raw": "Shubham Durgadas Undekar",
+                 "minutes": 195.0, "email": "Shubham.Undekar@niit.com"}
+    LEARNER = {"name": "Kirti Malpani", "raw": "Malpani, Kirti (Cognizant)",
+               "minutes": 180.0, "email": "Kirti.Biyani@cognizant.com"}
+
+    def _run(self, enrolled, emails, participants):
+        return match_participants(enrolled, participants, 195.0, 50, 195.0, enrolled_emails=emails)
+
+    def test_organizer_is_not_matched_to_a_learner_with_the_same_first_name(self):
+        results, _ = self._run(
+            ["Shubham Gangurde", "Kirti Malpani"],
+            {"Shubham Gangurde": "Shubham.Gangurde@cognizant.com", "Kirti Malpani": "Kirti.Biyani@cognizant.com"},
+            [self.ORGANIZER, self.LEARNER])
+        g = results["Shubham Gangurde"]
+        assert g["present"] is False and g["matched"] is False and g["attentiveness"] == 0.0
+        assert results["Kirti Malpani"]["present"] is True
+
+    def test_facilitators_never_show_up_in_the_unmatched_list(self):
+        _, unmatched = self._run(
+            ["Kirti Malpani"], {"Kirti Malpani": "Kirti.Biyani@cognizant.com"},
+            [self.ORGANIZER, self.LEARNER])
+        assert unmatched == []
+
+    def test_stackroute_staff_are_excluded_too(self):
+        staff = {"name": "Santosh Subramaniam", "raw": "Santosh Subramaniam", "minutes": 50.0,
+                 "email": "Santosh.Subramaniam@stackroute.in"}
+        results, unmatched = self._run(
+            ["Santosh Subramaniam"], {"Santosh Subramaniam": ""}, [staff])
+        assert results["Santosh Subramaniam"]["matched"] is False
+        assert unmatched == []
+
+    def test_a_learner_with_an_enrolled_niit_address_still_matches(self):
+        # Staff who are genuinely on the roster (their exact address is listed) are learners.
+        staff_learner = {"name": "Priya Rao", "raw": "Priya Rao", "minutes": 190.0,
+                         "email": "priya.rao@niit.com"}
+        results, _ = self._run(["Priya Rao"], {"Priya Rao": "priya.rao@niit.com"}, [staff_learner])
+        assert results["Priya Rao"]["present"] is True
+
+    def test_conflicting_email_blocks_the_fuzzy_tier(self):
+        # Near-identical names, but two different people per their emails.
+        other = {"name": "Rahul Sharme", "raw": "Rahul Sharme", "minutes": 90.0, "email": "rahul.sharme@x.com"}
+        results, _ = match_participants(
+            ["Rahul Sharma"], [other], 90.0, 50, 90.0,
+            enrolled_emails={"Rahul Sharma": "rahul.sharma@x.com"})
+        assert results["Rahul Sharma"]["matched"] is False
+
+    def test_fuzzy_tier_still_works_when_emails_agree_or_are_missing(self):
+        typo = {"name": "Rahul Sharme", "raw": "Rahul Sharme", "minutes": 90.0, "email": ""}
+        results, _ = match_participants(["Rahul Sharma"], [typo], 90.0, 50, 90.0,
+                                        enrolled_emails={"Rahul Sharma": "rahul.sharma@x.com"})
+        assert results["Rahul Sharma"]["matched"] is True and results["Rahul Sharma"]["uncertain"] is True
+
+    def test_first_name_review_candidate_skips_email_conflicts_and_facilitators(self):
+        results, _ = self._run(["Shubham Gangurde"], {"Shubham Gangurde": "Shubham.Gangurde@cognizant.com"},
+                               [self.ORGANIZER])
+        assert results["Shubham Gangurde"]["review"] is None  # facilitator is out of the pool
+
+    def test_first_name_only_without_emails_goes_to_review_not_present(self):
+        # e.g. an old Login-sheet style export with no emails at all
+        p = {"name": "Shubham Durgadas Undekar", "raw": "Shubham Durgadas Undekar", "minutes": 195.0}
+        results, _ = match_participants(["Shubham Gangurde"], [p], 195.0, 50, 195.0)
+        assert results["Shubham Gangurde"]["present"] is False
+        assert results["Shubham Gangurde"]["review"] == "Shubham Durgadas Undekar"
+
+    def test_is_facilitator_email_checks_the_domain_only(self):
+        assert _is_facilitator_email("a@niit.com") and _is_facilitator_email("a@in.niit.com")
+        assert _is_facilitator_email("A@STACKROUTE.IN")
+        assert not _is_facilitator_email("niit.fan@cognizant.com")  # name part, not domain
+        assert not _is_facilitator_email("") and not _is_facilitator_email(None)
+
+    def test_email_conflicts_needs_both_sides(self):
+        assert _email_conflicts("a@x.com", {"email": "b@x.com"}) is True
+        assert _email_conflicts("A@X.com", {"email": "a@x.com"}) is False
+        assert _email_conflicts("", {"email": "b@x.com"}) is False
+        assert _email_conflicts("a@x.com", {"email": ""}) is False
+
+    def test_end_to_end_real_shape_export_marks_gangurde_absent(self):
+        wb = openpyxl.Workbook(); ws = wb.active
+        ws.append(["Meeting Duration", "3h 15m"])
+        ws.append(["Name", "First Join", "Last Leave", "In-Meeting Duration", "Email", "Participant ID (UPN)", "Role"])
+        ws.append(["Shubham Durgadas Undekar", "10/07/26, 9:26 AM", "10/07/26, 12:42 PM", "3h 15m",
+                   "Shubham.Undekar@niit.com", "Shubham.Undekar@in.niit.com", "Organizer"])
+        ws.append(["Malpani, Kirti (Cognizant)", "10/07/26, 9:42 AM", "10/07/26, 12:25 PM", "2h 42m",
+                   "Kirti.Biyani@cognizant.com", "576868@cognizant.com", "Presenter"])
+        buf = io.BytesIO(); wb.save(buf)
+        parsed = parse_teams_export(buf.getvalue(), "raw.xlsx")
+        results, unmatched = match_participants(
+            ["Shubham Gangurde", "Kirti Malpani"], parsed["participants"], parsed["session_minutes"], 50,
+            parsed["max_minutes"],
+            enrolled_emails={"Shubham Gangurde": "Shubham.Gangurde@cognizant.com",
+                             "Kirti Malpani": "Kirti.Biyani@cognizant.com"})
+        assert results["Shubham Gangurde"]["present"] is False
+        assert results["Kirti Malpani"]["present"] is True
+        assert unmatched == []
