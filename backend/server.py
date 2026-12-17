@@ -16,7 +16,9 @@ from db import programs_col, sessions_col, mentors_col, seed_if_empty, new_id, n
 from excel_utils import time_to_minutes, parse_date_flexible
 from attendance_processor import (
     process_attendance, process_attendance_batch, process_feedback_only, parse_teams_export,
+    preview_nuveda, process_nuveda,
 )
+from nuveda_parser import NuvedaFormatError
 from schedule_parser import parse_schedule
 from sow_export import build_sow_excel, build_provision_excel
 import auth
@@ -1457,6 +1459,95 @@ async def attendance_feedback_only(
 
     await audit_mod.log_action(user, "Feedback consolidated",
                                f"file={tracker.filename}, feedback={feedback.filename}")
+
+    info_header = quote(json.dumps(summary))
+    return StreamingResponse(
+        io.BytesIO(out_bytes),
+        media_type=XLSX_MEDIA_TYPE,
+        headers={
+            "Content-Disposition": f'attachment; filename="{out_name}"',
+            "X-Process-Info": info_header,
+            "X-Output-Filename": quote(out_name),
+        },
+    )
+
+
+async def _schedule_topics_for(program_id):
+    """{iso_date: topic} from a program's schedule, to name Nuveda sessions the way
+    the team already does; {} without a program."""
+    if not program_id:
+        return {}
+    return {d: v["module_name"] for d, v in (await _sessions_by_date_for_program(program_id)).items()
+            if v.get("module_name")}
+
+
+@api.post("/attendance/nuveda/preview", responses=_R400)
+async def attendance_nuveda_preview(
+    request: Request,
+    report: Annotated[UploadFile, File()],
+    tracker: Annotated[UploadFile | None, File()] = None,
+    program_id: Annotated[str, Form()] = "",
+):
+    """Lists the sessions in a Nuveda report and which of them the tracker already
+    has, so the user picks what to add before anything is written."""
+    await auth.current_user_required(request)
+    report_bytes = await report.read()
+    tracker_bytes = await tracker.read() if tracker is not None else None
+    try:
+        return preview_nuveda(tracker_bytes, report_bytes, await _schedule_topics_for(program_id))
+    except NuvedaFormatError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:
+        logger.exception("nuveda preview failed")
+        raise HTTPException(400, f"Couldn't read the files: {e}")
+
+
+@api.post("/attendance/nuveda", responses=_R400)
+async def attendance_nuveda(
+    request: Request,
+    tracker: Annotated[UploadFile, File()],
+    report: Annotated[UploadFile, File()],
+    session_keys: Annotated[List[str], Form(default_factory=list)],
+    session_names: Annotated[List[str], Form(default_factory=list)],
+    feedback: Annotated[UploadFile | None, File()] = None,
+    threshold: Annotated[int, Form()] = 50,
+    program_id: Annotated[str, Form()] = "",
+):
+    """Appends the chosen sessions of a Nuveda attendance report to the tracker in
+    the same Consolidated / Overall / Login format as the Teams flow."""
+    user = await auth.current_user_required(request)
+    if session_names and len(session_names) != len(session_keys):
+        raise HTTPException(400, "Each selected session needs a matching name")
+    if feedback is not None and not program_id:
+        raise HTTPException(400, "Select a program so feedback can be matched against its schedule")
+
+    tracker_bytes = await tracker.read()
+    report_bytes = await report.read()
+    feedback_bytes = await feedback.read() if feedback is not None else None
+    sessions_by_date = await _sessions_by_date_for_program(program_id) if feedback is not None else None
+    try:
+        out_bytes, out_name, summary = process_nuveda(
+            tracker_bytes, tracker.filename, report_bytes, threshold,
+            selected_keys=session_keys or None,
+            names_by_key=dict(zip(session_keys, session_names)) if session_names else None,
+            feedback_bytes=feedback_bytes, sessions_by_date=sessions_by_date,
+        )
+    except (NuvedaFormatError, ValueError) as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:
+        logger.exception("nuveda attendance processing failed")
+        raise HTTPException(400, f"Processing failed: {e}")
+
+    if program_id:
+        for day in summary["days"]:
+            await logic.save_attendance_record(
+                program_id, day["session_name"], day["session_date"], day,
+                day.get("avg_attendance_pct", 0.0), day.get("avg_attentiveness_pct", 0.0),
+                tracker.filename)
+
+    await audit_mod.log_action(user, "Nuveda attendance processed",
+                               f"sessions={summary['sessions_processed']}, file={tracker.filename}, "
+                               f"report={report.filename}")
 
     info_header = quote(json.dumps(summary))
     return StreamingResponse(

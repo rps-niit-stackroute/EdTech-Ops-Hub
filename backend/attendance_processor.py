@@ -701,7 +701,16 @@ def _process_one_session(wb, teams_bytes, teams_name, session_name, session_date
     """Appends a single Teams export's session onto an already-open tracker workbook
     (mutated in place) and returns that day's info dict. Shared by the single-session
     and multi-day-batch entry points so a batch is just this called N times against
-    the same workbook before a single save, instead of N separate load/save round trips.
+    the same workbook before a single save, instead of N separate load/save round trips."""
+    return _apply_session(wb, parse_teams_export(teams_bytes, teams_name), session_name,
+                          session_date_iso, threshold_pct, scheduled_minutes)
+
+
+def _apply_session(wb, parsed, session_name, session_date_iso, threshold_pct, scheduled_minutes=None):
+    """Appends one already-parsed session ({participants, session_minutes, max_minutes},
+    the shape parse_teams_export returns) to the tracker's Consolidated, Overall and
+    Login sheets and returns that day's info dict. Teams and Nuveda both land here,
+    so the tracker comes out in exactly the same format whichever platform ran it.
 
     scheduled_minutes: the session's planned duration from the program schedule, if
     known. Attendance/attentiveness are measured against whichever is SMALLER of the
@@ -709,7 +718,6 @@ def _process_one_session(wb, teams_bytes, teams_name, session_name, session_date
     the planned end doesn't inflate the denominator for everyone (capped at what was
     scheduled), while a session that wrapped up early is still measured against what
     actually happened (the shorter, real duration), not padded out to the schedule."""
-    parsed = parse_teams_export(teams_bytes, teams_name)
     participants = parsed["participants"]
     session_minutes = parsed["session_minutes"]
     max_minutes = parsed["max_minutes"]
@@ -884,4 +892,132 @@ def process_feedback_only(tracker_bytes, tracker_name, feedback_bytes, sessions_
     out_name = rename_with_new_date(tracker_name, max(dated).date().isoformat()) if dated else tracker_name
 
     summary = {"feedback": feedback, "output_filename": out_name}
+    return out.getvalue(), out_name, summary
+
+
+# ----------------------------- Nuveda LMS -----------------------------
+_LABEL_DATE_RE = re.compile(r"\((\d{1,2})-(\d{1,2})-(\d{2}|\d{4})\)")
+
+
+def existing_tracker_dates(wb):
+    """ISO dates of every session already appended to this tracker, read from the
+    "(dd-mm-yy)" at the end of each day header on the Consolidated sheet (falling
+    back to the Overall sheet). A Nuveda report repeats every earlier session, so
+    these are the days to leave alone."""
+    from datetime import date as _date
+    found = set()
+    for keys in (["consolidated", "report"], ["overall", "attendance %"]):
+        ws = next((wb[n] for n in wb.sheetnames if any(k in n.lower() for k in keys)), None)
+        if ws is None:
+            continue
+        for c in range(1, ws.max_column + 1):
+            for m in _LABEL_DATE_RE.finditer(str(ws.cell(row=1, column=c).value or "")):
+                d, mo, y = (int(x) for x in m.groups())
+                try:
+                    found.add(_date(y if y > 99 else 2000 + y, mo, d).isoformat())
+                except ValueError:
+                    continue
+        if found:
+            break
+    return found
+
+
+# Someone away this long between their first join and last leave is worth a look
+# even if their total still clears the threshold (e.g. joined, left for 40 minutes,
+# came back for the close).
+NUVEDA_AWAY_FLAG_MINUTES = 15
+
+
+def _nuveda_checks(s, info, threshold_pct):
+    """The login-time checks a Nuveda day needs on top of the normal summary."""
+    minutes = s["session_minutes"] or 0
+    short = [p["raw"] for p in s["participants"]
+             if p.get("nuveda_status", "").lower() == "yes" and minutes
+             and p["minutes"] / minutes < threshold_pct / 100.0]
+    return {
+        "nuveda_yes_below_threshold": short,
+        "nuveda_marked_no_login": list(s.get("marked_no_login", [])),
+        "left_mid_session": [{"name": p["raw"], "away_minutes": round(p["away_minutes"]),
+                              "logins": p["logins"]}
+                             for p in s["participants"]
+                             if p.get("away_minutes", 0) >= NUVEDA_AWAY_FLAG_MINUTES],
+        "excluded_facilitators": list(s.get("excluded", [])),
+        "window": f"{s['start']}-{s['end']}",
+    }
+
+
+def preview_nuveda(tracker_bytes, report_bytes, schedule_topics_by_date=None):
+    """What a Nuveda report holds, before anything is written: every session in it,
+    whether the tracker already has that date, and the name it would be given.
+    schedule_topics_by_date: optional {iso_date: topic} from the program schedule."""
+    from nuveda_parser import parse_nuveda_report, session_key
+    report = parse_nuveda_report(report_bytes)
+    have = existing_tracker_dates(openpyxl.load_workbook(io.BytesIO(tracker_bytes))) if tracker_bytes else set()
+    topics = schedule_topics_by_date or {}
+    sessions = []
+    for s in report["sessions"]:
+        sessions.append({
+            "key": session_key(s),
+            "date": s["session_date"],
+            "start": s["start"],
+            "end": s["end"],
+            "title": s["session_title"],
+            "suggested_name": topics.get(s["session_date"]) or s["session_title"],
+            "facilitator": s["facilitator"],
+            "logged_in": len(s["participants"]),
+            "already_in_tracker": s["session_date"] in have,
+        })
+    return {"delivery_title": report["delivery_title"], "sessions": sessions}
+
+
+def process_nuveda(tracker_bytes, tracker_name, report_bytes, threshold_pct, selected_keys=None,
+                   names_by_key=None, feedback_bytes=None, sessions_by_date=None):
+    """Appends a Nuveda report's sessions to a tracker in the same format as Teams.
+    selected_keys: which sessions (nuveda_parser.session_key) to add; None = every
+    session whose date isn't in the tracker yet. names_by_key: the column name for
+    each, defaulting to Nuveda's session title. Attendance is measured against the
+    session's actual start-end from the report itself. An optional feedback-form
+    export is consolidated exactly as in the Teams batch flow.
+    Returns (output_bytes, output_filename, summary_dict)."""
+    from nuveda_parser import parse_nuveda_report, session_key
+    report = parse_nuveda_report(report_bytes)
+    wb = openpyxl.load_workbook(io.BytesIO(tracker_bytes))
+    have = existing_tracker_dates(wb)
+    names_by_key = names_by_key or {}
+
+    if selected_keys is None:
+        chosen = [s for s in report["sessions"] if s["session_date"] not in have]
+    else:
+        wanted = set(selected_keys)
+        chosen = [s for s in report["sessions"] if session_key(s) in wanted]
+        missing = wanted - {session_key(s) for s in report["sessions"]}
+        if missing:
+            raise ValueError(f"Not in this Nuveda report: {', '.join(sorted(missing))}")
+    skipped = [{"date": s["session_date"], "title": s["session_title"]}
+               for s in report["sessions"] if s not in chosen]
+
+    days = []
+    for s in chosen:
+        name = (names_by_key.get(session_key(s)) or "").strip() or s["session_title"]
+        info = _apply_session(wb, s, name, s["session_date"], threshold_pct)
+        info.update(_nuveda_checks(s, info, threshold_pct))
+        info["session_name"] = name
+        info["session_date"] = s["session_date"]
+        info["source_filename"] = s["sheet"]
+        days.append(info)
+
+    summary = {"days": days, "sessions_processed": len(days), "skipped": skipped,
+               "delivery_title": report["delivery_title"]}
+    if feedback_bytes is not None:
+        feedback_rows = parse_feedback_export(feedback_bytes)
+        summary["feedback"] = append_feedback_sheet(wb, feedback_rows, sessions_by_date or {})
+    if not days and feedback_bytes is None:
+        raise ValueError("Every session in this Nuveda report is already in the tracker — nothing new to add.")
+
+    out = io.BytesIO()
+    wb.save(out)
+    out.seek(0)
+    latest = max((d["session_date"] for d in days), default=None)
+    out_name = rename_with_new_date(tracker_name, latest) if latest else tracker_name
+    summary["output_filename"] = out_name
     return out.getvalue(), out_name, summary

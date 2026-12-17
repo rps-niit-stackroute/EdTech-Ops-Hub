@@ -11,7 +11,6 @@ import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
 import {
-  Upload,
   FileSpreadsheet,
   Loader2,
   Download,
@@ -23,66 +22,10 @@ import {
   Trash2,
   MessageSquareText,
 } from "lucide-react";
-
-function FileDrop({ id, label, accept, file, onChange, testid }) {
-  return (
-    <div>
-      <Label className="label-caps">{label}</Label>
-      <label
-        htmlFor={id}
-        className={`mt-2 flex cursor-pointer items-center gap-3 rounded-md border border-dashed px-4 py-4 transition-colors ${
-          file ? "border-blue-400 bg-blue-50/50" : "border-slate-300 hover:border-slate-400 bg-slate-50"
-        }`}
-      >
-        <div className="flex h-9 w-9 items-center justify-center rounded-md bg-white border border-slate-200">
-          {file ? <FileSpreadsheet className="h-4 w-4 text-blue-600" /> : <Upload className="h-4 w-4 text-slate-400" />}
-        </div>
-        <div className="min-w-0">
-          <div className="truncate text-sm font-medium text-slate-700">
-            {file ? file.name : "Click to choose file"}
-          </div>
-          <div className="text-xs text-slate-400">{accept}</div>
-        </div>
-        <input
-          id={id}
-          type="file"
-          accept={accept}
-          className="hidden"
-          data-testid={testid}
-          onChange={(e) => onChange(e.target.files[0] || null)}
-        />
-      </label>
-    </div>
-  );
-}
-
-async function extractErrorMessage(err, fallback) {
-  if (!err.response?.data) return fallback;
-  try {
-    const text = await err.response.data.text();
-    return JSON.parse(text).detail || fallback;
-  } catch (parseErr) {
-    console.debug("Could not parse error response body", parseErr);
-    return fallback;
-  }
-}
-
-function downloadBlob(blobUrl, filename) {
-  if (!blobUrl || !filename) return;
-  const a = document.createElement("a");
-  a.href = blobUrl;
-  a.download = filename;
-  a.click();
-}
-
-function Stat({ label, value, className = "" }) {
-  return (
-    <div className="rounded-md bg-slate-50 p-3">
-      <div className={`font-mono-data text-xl font-bold text-slate-900 ${className}`}>{value}</div>
-      <div className="label-caps mt-0.5 !text-[0.6rem]">{label}</div>
-    </div>
-  );
-}
+import {
+  FileDrop, extractErrorMessage, downloadBlob, Stat, FeedbackSummary,
+} from "@/components/AttendanceShared";
+import NuvedaAttendance from "@/pages/NuvedaAttendance";
 
 function SingleSessionTab() {
   const [tracker, setTracker] = useState(null);
@@ -372,37 +315,6 @@ function SingleSessionTab() {
         )}
       </div>
     </div>
-  );
-}
-
-function FeedbackSummary({ feedback }) {
-  if (!feedback.sheet_found) {
-    return (
-      <p className="mt-2 text-xs text-amber-700">
-        This tracker has no Feedback sheet — nothing was added.
-      </p>
-    );
-  }
-  if (feedback.columns_missing) {
-    return (
-      <p className="mt-2 text-xs text-amber-700">
-        The Feedback sheet is missing a Date or Participant Name column — nothing was added.
-      </p>
-    );
-  }
-  return (
-    <>
-      <div className="mt-2 grid grid-cols-3 gap-2 text-center">
-        <Stat label="Added" value={feedback.added} className="text-green-600" />
-        <Stat label="Already had" value={feedback.skipped_existing_dates} />
-        <Stat label="Unmatched" value={feedback.unmatched_rows} className="text-amber-600" />
-      </div>
-      {feedback.unmatched_dates?.length > 0 && (
-        <p className="mt-2 text-xs text-amber-700">
-          No schedule found for: {feedback.unmatched_dates.join(", ")}
-        </p>
-      )}
-    </>
   );
 }
 
@@ -917,19 +829,31 @@ export default function Attendance() {
       <header className="mb-8">
         <h1 className="font-display text-4xl font-bold tracking-tight text-slate-900">Attendance Tracker</h1>
         <p className="mt-1 text-sm text-slate-500">
-          Append Teams sessions to your master tracker — preserving format, colors &amp; structure.
+          Append each session to your master tracker — preserving format, colors &amp; structure — from
+          Microsoft Teams or the Nuveda platform.
         </p>
       </header>
 
-      <Tabs defaultValue="single">
-        <TabsList className="mb-6" data-testid="attendance-tabs">
-          <TabsTrigger value="single" data-testid="attendance-tab-single">Single Session</TabsTrigger>
-          <TabsTrigger value="batch" data-testid="attendance-tab-batch">Consolidate Multiple Days</TabsTrigger>
-          <TabsTrigger value="feedback" data-testid="attendance-tab-feedback">Feedback Only</TabsTrigger>
+      <Tabs defaultValue="teams">
+        <TabsList className="mb-4" data-testid="attendance-platform-tabs">
+          <TabsTrigger value="teams" data-testid="attendance-platform-teams">Teams Attendance</TabsTrigger>
+          <TabsTrigger value="nuveda" data-testid="attendance-platform-nuveda">Nuveda Platform Attendance</TabsTrigger>
         </TabsList>
-        <TabsContent value="single"><SingleSessionTab /></TabsContent>
-        <TabsContent value="batch"><BatchSessionTab /></TabsContent>
-        <TabsContent value="feedback"><FeedbackOnlyTab /></TabsContent>
+
+        <TabsContent value="teams">
+          <Tabs defaultValue="single">
+            <TabsList className="mb-6" data-testid="attendance-tabs">
+              <TabsTrigger value="single" data-testid="attendance-tab-single">Single Session</TabsTrigger>
+              <TabsTrigger value="batch" data-testid="attendance-tab-batch">Consolidate Multiple Days</TabsTrigger>
+              <TabsTrigger value="feedback" data-testid="attendance-tab-feedback">Feedback Only</TabsTrigger>
+            </TabsList>
+            <TabsContent value="single"><SingleSessionTab /></TabsContent>
+            <TabsContent value="batch"><BatchSessionTab /></TabsContent>
+            <TabsContent value="feedback"><FeedbackOnlyTab /></TabsContent>
+          </Tabs>
+        </TabsContent>
+
+        <TabsContent value="nuveda"><NuvedaAttendance /></TabsContent>
       </Tabs>
     </div>
   );
