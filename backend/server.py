@@ -13,7 +13,7 @@ import os
 import io
 
 from db import programs_col, sessions_col, mentors_col, seed_if_empty, new_id, now_iso
-from excel_utils import time_to_minutes
+from excel_utils import time_to_minutes, parse_date_flexible
 from attendance_processor import (
     process_attendance, process_attendance_batch, process_feedback_only, parse_teams_export,
 )
@@ -94,6 +94,7 @@ class ProgramStatusIn(BaseModel):
 class SessionIn(BaseModel):
     program_id: Optional[str] = None
     date: str
+    planned_date: Optional[str] = None
     start_time: str
     end_time: str
     duration: Optional[float] = None
@@ -103,6 +104,8 @@ class SessionIn(BaseModel):
 
 class SessionUpdate(BaseModel):
     date: Optional[str] = None
+    # "" clears it (the session is no longer measured against a plan).
+    planned_date: Optional[str] = None
     start_time: Optional[str] = None
     end_time: Optional[str] = None
     duration: Optional[float] = None
@@ -206,6 +209,16 @@ def session_hours(s):
         except Exception:
             pass
     return 0.0
+
+
+def clean_planned_date(value):
+    """A planned date as stored on a session: ISO 'YYYY-MM-DD', or None when it's
+    blank or unreadable (a bad value just means no variance for that session)."""
+    return parse_date_flexible(value) if value not in (None, "") else None
+
+
+def with_variance(s):
+    return {**s, "variance_days": logic.session_variance_days(s)}
 
 
 def overlaps(a, b):
@@ -411,7 +424,8 @@ async def serialize_program(p, with_health=True):
     sess = await clean_sessions({"program_id": p["id"]})
     sess_mentors = {s["mentor_name"].strip() for s in sess if s.get("mentor_name")}
     mentors = list(dict.fromkeys(list(p.get("mentors", [])) + sorted(sess_mentors)))
-    out = {**p, "session_count": len(sess), "mentors": mentors}
+    out = {**p, "session_count": len(sess), "mentors": mentors,
+           "variance": logic.variance_summary(sess)}
     if with_health:
         out["health"] = await logic.compute_health(p["id"], sess)
     return out
@@ -450,7 +464,7 @@ async def get_program(program_id: str, user: CurrentUser):
     sess = await clean_sessions({"program_id": program_id}, include_cancelled=True)
     sess.sort(key=lambda s: (s["date"], s["start_time"]))
     base = await serialize_program(p)
-    return {**base, "sessions": sess}
+    return {**base, "sessions": [with_variance(s) for s in sess]}
 
 
 @api.get("/programs/{program_id}/health", responses=_R403_404)
@@ -524,7 +538,8 @@ async def upload_schedule(program_id: str, request: Request, file: Annotated[Upl
     clean, conflicts = [], []
     for s in parsed:
         mentor = s["mentor_name"] or (p.get("mentors") or [""])[0]
-        row = {"date": s["date"], "start_time": s["start_time"], "end_time": s["end_time"],
+        row = {"date": s["date"], "planned_date": s.get("planned_date"),
+               "start_time": s["start_time"], "end_time": s["end_time"],
                "duration": s.get("duration"), "topic": s["topic"], "mentor_name": mentor}
         avail = await logic.check_availability(mentor, s["date"], s["start_time"], s["end_time"])
         if avail["available"]:
@@ -573,7 +588,8 @@ async def replace_schedule(program_id: str, request: Request, file: Annotated[Up
     clean, conflicts = [], []
     for s in parsed:
         mentor = s["mentor_name"] or (p.get("mentors") or [""])[0]
-        row = {"date": s["date"], "start_time": s["start_time"], "end_time": s["end_time"],
+        row = {"date": s["date"], "planned_date": s.get("planned_date"),
+               "start_time": s["start_time"], "end_time": s["end_time"],
                "duration": s.get("duration"), "topic": s["topic"], "mentor_name": mentor}
         avail = await logic.check_availability(mentor, s["date"], s["start_time"], s["end_time"])
         if avail["available"]:
@@ -608,6 +624,9 @@ async def bulk_sessions(program_id: str, request: Request, payload: Annotated[di
                "mentor_name": mentor}
         if s.get("duration") is not None:
             doc["duration"] = s.get("duration")
+        planned = clean_planned_date(s.get("planned_date"))
+        if planned:
+            doc["planned_date"] = planned
         await sessions_col.insert_one(doc)
         inserted += 1
     await audit_mod.log_action(user, "Schedule committed",
@@ -638,9 +657,12 @@ async def create_session(body: SessionIn, request: Request):
     if not avail["available"]:
         raise HTTPException(409, conflict_message(body.mentor_name, avail["conflicts"][0]))
     doc = {"id": new_id(), **body.model_dump()}
+    doc["planned_date"] = clean_planned_date(body.planned_date)
+    if doc["planned_date"] is None:
+        doc.pop("planned_date")
     await sessions_col.insert_one(doc)
     await audit_mod.log_action(user, "Session added", f"{body.topic} · {body.date} · {body.mentor_name}")
-    return {k: v for k, v in doc.items() if k != "_id"}
+    return with_variance({k: v for k, v in doc.items() if k != "_id"})
 
 
 _SCHEDULE_FIELDS = ("date", "start_time", "end_time", "duration")
@@ -650,6 +672,9 @@ _SCHEDULE_FIELDS = ("date", "start_time", "end_time", "duration")
 async def update_session(session_id: str, body: SessionUpdate, request: Request):
     user = await auth.current_user_required(request)
     upd = {k: v for k, v in body.model_dump().items() if v is not None}
+    if "planned_date" in upd:
+        # The baseline a session is measured against; "" (or anything unreadable) clears it.
+        upd["planned_date"] = clean_planned_date(upd["planned_date"])
     existing = await sessions_col.find_one({"id": session_id}, {"_id": 0})
     if not existing:
         raise HTTPException(404, SESSION_NOT_FOUND)
@@ -673,7 +698,7 @@ async def update_session(session_id: str, body: SessionUpdate, request: Request)
             {f: existing.get(f) for f in _SCHEDULE_FIELDS}, {f: merged.get(f) for f in _SCHEDULE_FIELDS},
             user.get("name") if user else "Unknown")
     await audit_mod.log_action(user, "Session edited", f"{s.get('topic')} · {s.get('date')}")
-    return s
+    return with_variance(s)
 
 
 @api.patch("/sessions/{session_id}/status", responses=_R403_404_409)
@@ -695,7 +720,7 @@ async def set_session_status(session_id: str, body: SessionStatusIn, request: Re
     if p:
         _assert_program_access(user, p)
     if (s.get("status") or "scheduled") == body.status:
-        return s
+        return with_variance(s)
     if body.status == "scheduled":
         avail = await logic.check_availability(s["mentor_name"], s["date"], s["start_time"], s["end_time"],
                                                exclude_session_id=session_id)
@@ -712,7 +737,7 @@ async def set_session_status(session_id: str, body: SessionStatusIn, request: Re
         await audit_mod.log_action(user, "Session cancelled", f"{s.get('topic')} · {s.get('date')}")
     else:
         await audit_mod.log_action(user, "Session restored", f"{s.get('topic')} · {s.get('date')}")
-    return updated
+    return with_variance(updated)
 
 
 @api.delete("/sessions/{session_id}", responses=_R403_404)

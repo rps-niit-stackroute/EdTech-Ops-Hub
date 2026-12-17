@@ -34,6 +34,55 @@ def health_color(score):
     return "red"
 
 
+def _iso_date(value):
+    try:
+        return date.fromisoformat(str(value)[:10]) if value else None
+    except ValueError:
+        return None
+
+
+def session_variance_days(s):
+    """Calendar days between when a session was planned and when it actually runs:
+    positive = running late (planned today, held tomorrow = +1), negative = earlier
+    than planned, 0 = on plan, None = no planned date to compare against. Always
+    worked out from the session's current date, so moving a session back towards
+    its planned date brings the variance down by itself."""
+    actual, planned = _iso_date(s.get("date")), _iso_date(s.get("planned_date"))
+    if actual is None or planned is None:
+        return None
+    return (actual - planned).days
+
+
+def variance_summary(sessions):
+    """Program-level picture of schedule variance over its non-cancelled sessions.
+    end_slip_days is how much later the program now finishes than planned: its last
+    session's date minus the last planned date. Sessions added on top of the plan
+    count towards the finish, since they push the real end date out too."""
+    live = [s for s in sessions if s.get("status") != "cancelled"]
+    tracked = []
+    for s in live:
+        v = session_variance_days(s)
+        if v is not None:
+            tracked.append((_iso_date(s.get("planned_date")), v))
+    delays = [v for _, v in tracked if v > 0]
+    end_slip = None
+    if tracked:
+        last_planned = max(p for p, _ in tracked)
+        last_actual = max(d for d in (_iso_date(s.get("date")) for s in live) if d is not None)
+        end_slip = (last_actual - last_planned).days
+    return {
+        "sessions": len(live),
+        "tracked": len(tracked),
+        "untracked": len(live) - len(tracked),
+        "on_plan": sum(1 for _, v in tracked if v == 0),
+        "delayed": len(delays),
+        "ahead": sum(1 for _, v in tracked if v < 0),
+        "max_delay_days": max(delays, default=0),
+        "avg_delay_days": round(sum(delays) / len(delays), 1) if delays else 0,
+        "end_slip_days": end_slip,
+    }
+
+
 async def compute_health(program_id, sessions=None):
     """Equal-weighted (33.33% each): attendance %, attentiveness %, completion rate."""
     if sessions is None:

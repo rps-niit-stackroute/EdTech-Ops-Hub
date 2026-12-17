@@ -9,6 +9,8 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import HealthBadge from "@/components/HealthBadge";
+import ScheduleVariance, { VarianceBadge, EndSlipBadge } from "@/components/ScheduleVariance";
+import { varianceDays } from "@/lib/variance";
 import MentorInput, { mentorSuggestions } from "@/components/MentorInput";
 import {
   Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger,
@@ -93,6 +95,15 @@ function SessionRow({ s, onChange, onSave, onDelete, onToggleCancel, mentors }) 
         <div className="col-span-5">
           <MentorInput className="h-8 text-xs" value={s.mentor_name || ""} onChange={(v) => onChange({ mentor_name: v })} mentors={mentors} disabled={isCancelled} testid="session-mentor-input" />
         </div>
+        <label className="col-span-4 flex items-center gap-1.5 text-[11px] text-slate-500">
+          <span className="shrink-0">Planned</span>
+          <Input type="date" className="h-8 text-xs" value={s.planned_date || ""} disabled={isCancelled}
+            onChange={(e) => onChange({ planned_date: e.target.value })} data-testid="session-planned-input" />
+        </label>
+        <div className="col-span-8 flex items-center">
+          {/* Worked out from the row as it is on screen, so moving the date shows the new variance before saving. */}
+          <VarianceBadge days={varianceDays(s.date, s.planned_date)} />
+        </div>
       </div>
       <div className="mt-2 flex items-center justify-between gap-2">
         {isCancelled ? <span className="text-xs text-slate-400">Restore it to edit again</span> : <AvailabilityHint state={avail} />}
@@ -155,7 +166,8 @@ function ScheduleResolver({ data, onDone, onClose, mentors }) {
     setCommitting(true);
     try {
       const resolved = rows.filter((r) => !r.skip).map((r) => ({
-        date: r.date, start_time: r.start_time, end_time: r.end_time, topic: r.topic, mentor_name: r.mentor_name,
+        date: r.date, planned_date: r.planned_date, start_time: r.start_time, end_time: r.end_time,
+        topic: r.topic, mentor_name: r.mentor_name,
       }));
       const sessions = [...data.clean, ...resolved];
       const r = await api.post(`/programs/${data.programId}/sessions/bulk`, { sessions });
@@ -363,7 +375,8 @@ function EditDrawer({ programId, open, onOpenChange, onChanged, mentors }) {
   const saveSession = async (s) => {
     try {
       await api.put(`/sessions/${s.id}`, {
-        date: s.date, start_time: s.start_time, end_time: s.end_time, topic: s.topic, mentor_name: s.mentor_name,
+        date: s.date, planned_date: s.planned_date || "", start_time: s.start_time, end_time: s.end_time,
+        topic: s.topic, mentor_name: s.mentor_name,
       });
       toast.success("Session saved.");
       onChanged();
@@ -386,6 +399,10 @@ function EditDrawer({ programId, open, onOpenChange, onChanged, mentors }) {
     try {
       const r = await api.patch(`/sessions/${sid}/status`, { status });
       setDetail((d) => ({ ...d, sessions: d.sessions.map((s) => (s.id === sid ? r.data : s)) }));
+      // Cancelled sessions drop out of the variance summary, so refresh just that part.
+      api.get(`/programs/${programId}`)
+        .then((fresh) => setDetail((d) => ({ ...d, variance: fresh.data.variance })))
+        .catch((err) => console.error("Failed to refresh schedule variance", err));
       toast.success(status === "cancelled" ? "Session cancelled." : "Session restored.");
       onChanged();
     } catch (e) {
@@ -463,6 +480,11 @@ function EditDrawer({ programId, open, onOpenChange, onChanged, mentors }) {
                   </AlertDialogContent>
                 </AlertDialog>
               )}
+            </div>
+
+            <div className="mt-6" data-testid="schedule-variance-section">
+              <h3 className="label-caps mb-2">Schedule Variance</h3>
+              <ScheduleVariance variance={detail.variance} />
             </div>
 
             <div className="mt-6">
@@ -666,6 +688,11 @@ function ProgramCard({ p, colorMap, setProgramStatus, setEditId, removeProgram }
         <Row icon={Building2} text={p.client} />
         <Row icon={Hash} text={<span className="font-mono-data text-xs">{p.project_code}</span>} />
         <Row icon={Users} text={p.mentors?.length ? p.mentors.join(", ") : "No mentors"} />
+        {p.variance?.tracked > 0 && (
+          <div className="pt-1">
+            <EndSlipBadge variance={p.variance} testid={`program-variance-${p.id}`} />
+          </div>
+        )}
       </div>
       <div className="mt-4 flex items-center justify-between border-t border-slate-100 pt-3">
         <div className="flex items-center gap-2">

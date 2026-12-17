@@ -362,3 +362,124 @@ class TestParseSchedule:
         assert sessions[0]["date"] == "2026-05-22"
         assert sessions[0]["topic"] == "Intro"
         assert sessions[0]["mentor_name"] == "John"
+
+
+HEADER = ["Date", "Start Time", "End Time", "Topic", "Mentor"]
+
+
+def _multi_tab_bytes(tabs, active):
+    """tabs: list of (title, rows). active: title of the tab that was open when saved."""
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+    for title, rows in tabs:
+        ws = wb.create_sheet(title)
+        for r in rows:
+            ws.append(r)
+    wb.active = wb.sheetnames.index(active)
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def _row(topic, date="2027-01-12"):
+    return [date, "6:00 PM", "8:00 PM", topic, "Rahul Mehta"]
+
+
+class TestSheetSelection:
+    """The upload template has 'Schedule', 'How to fill' and 'Example' tabs; the parser
+    used to read only whichever tab was open when the file was saved."""
+
+    TEMPLATE = [
+        ("Schedule", [HEADER, _row("Real session")]),
+        ("How to fill", [["Fill the Schedule tab"], ["Date", "Start Time and End Time must be real dates"]]),
+        ("Example", [HEADER, _row("Example session")]),
+    ]
+
+    def test_open_schedule_tab_is_read(self):
+        sessions = parse_schedule(_multi_tab_bytes(self.TEMPLATE, "Schedule"))
+        assert [s["topic"] for s in sessions] == ["Real session"]
+
+    def test_saved_on_instructions_tab_still_reads_schedule_tab(self):
+        sessions = parse_schedule(_multi_tab_bytes(self.TEMPLATE, "How to fill"))
+        assert [s["topic"] for s in sessions] == ["Real session"]
+
+    def test_saved_on_example_tab_reads_schedule_not_example(self):
+        sessions = parse_schedule(_multi_tab_bytes(self.TEMPLATE, "Example"))
+        assert [s["topic"] for s in sessions] == ["Real session"]
+
+    def test_empty_schedule_tab_never_falls_back_to_example(self):
+        tabs = [("Schedule", [HEADER]), self.TEMPLATE[1], self.TEMPLATE[2]]
+        assert parse_schedule(_multi_tab_bytes(tabs, "Example")) == []
+        assert parse_schedule(_multi_tab_bytes(tabs, "How to fill")) == []
+
+    def test_schedule_tab_name_is_case_and_space_insensitive(self):
+        tabs = [(" schedule ", [HEADER, _row("Real session")]), ("Notes", [["nothing here"]])]
+        sessions = parse_schedule(_multi_tab_bytes(tabs, "Notes"))
+        assert [s["topic"] for s in sessions] == ["Real session"]
+
+    def test_open_tab_with_sessions_wins_over_a_schedule_tab(self):
+        tabs = [("Schedule", [HEADER, _row("Old copy")]), ("Batch 2", [HEADER, _row("Batch 2 session")])]
+        sessions = parse_schedule(_multi_tab_bytes(tabs, "Batch 2"))
+        assert [s["topic"] for s in sessions] == ["Batch 2 session"]
+
+    def test_master_calendar_never_borrows_another_programs_tab(self):
+        # One tab per program and no 'Schedule' tab: an empty open tab stays empty
+        # rather than silently importing some other program's sessions.
+        tabs = [("SOW", [["Month", "Client", "Total Hours"]]),
+                ("Program A", [HEADER, _row("Program A session")]),
+                ("Program B", [HEADER, _row("Program B session")])]
+        assert parse_schedule(_multi_tab_bytes(tabs, "SOW")) == []
+        assert [s["topic"] for s in parse_schedule(_multi_tab_bytes(tabs, "Program B"))] == ["Program B session"]
+
+    def test_lone_example_style_tab_is_still_read(self):
+        # A file whose only tab happens to be called 'Sample schedule' behaves as before.
+        tabs = [("Sample schedule", [HEADER, _row("Only session")])]
+        assert [s["topic"] for s in parse_schedule(_multi_tab_bytes(tabs, "Sample schedule"))] == ["Only session"]
+
+
+class TestPlannedAndActualDates:
+    """Schedules like the Techedge one carry Planned Date / Planned Day next to Actual
+    Date / Actual Day. Sessions run on the actual date; the planned one is only kept
+    to measure variance."""
+
+    def test_actual_date_is_the_session_date_even_when_planned_comes_first(self):
+        header = ["s. no.", "planned date", "planned day", "actual date", "actual day", "variance", "module"]
+        cols = _find_columns(header)
+        assert cols["date"] == 3
+        assert cols["planned_date"] == 1
+
+    def test_expected_date_counts_as_planned(self):
+        cols = _find_columns(["expected date", "date", "topic"])
+        assert cols["date"] == 1
+        assert cols["planned_date"] == 0
+
+    def test_plain_date_column_has_no_planned_date(self):
+        cols = _find_columns(["date", "start time", "end time", "topic"])
+        assert cols["date"] == 0
+        assert cols["planned_date"] is None
+
+    def test_only_a_planned_column_is_still_used_as_the_date(self):
+        cols = _find_columns(["planned date", "topic"])
+        assert cols["date"] == 0
+        assert cols["planned_date"] is None
+
+    def test_techedge_layout_end_to_end(self):
+        rows = [
+            ["S. No.", "Planned Date ", "Planned Day", "Actual Date", "Actual Day", "Variance",
+             "Module", "Session Duration (Hrs.)", "Time (IST)", "Mentor"],
+            [None, None, None, None, None, None, "Broaden"],                       # phase heading row
+            [1, "22-10-2026", "Thursday", "22-10-2026", "Thursday", 0,
+             "Reimagine Architecture", 1.5, "3:45 PM-5:15 PM", "Ravi Kumar"],
+            [7, None, None, "17-11-2026", "Tuesday", None,                         # added, never planned
+             "Recap session-1", 3, "9:30 AM-12:30 PM", "Ravi Kumar"],
+            [9, "17-11-2026", "Tuesday", "01-12-2026", "Tuesday", -14,
+             "Immerse 1", 6, "9:30 AM--3:30 PM", "Ravi Kumar"],
+        ]
+        sessions = parse_schedule(_wb_bytes(rows))
+        assert [(s["date"], s["planned_date"]) for s in sessions] == [
+            ("2026-10-22", "2026-10-22"),
+            ("2026-11-17", None),
+            ("2026-12-01", "2026-11-17"),
+        ]
+        assert sessions[2]["start_time"] == "09:30" and sessions[2]["end_time"] == "15:30"
+        assert sessions[2]["topic"] == "Immerse 1"

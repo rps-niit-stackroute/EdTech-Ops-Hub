@@ -638,3 +638,87 @@ describe("Programs — Mentors tab", () => {
     expect(toast.success).toHaveBeenCalledWith("Mentor removed from directory.");
   });
 });
+
+describe("Programs — schedule variance", () => {
+  const LATE = {
+    id: "s-late", date: "2026-12-01", planned_date: "2026-11-17", variance_days: 14,
+    start_time: "09:30", end_time: "15:30", topic: "Immerse 1", mentor_name: "Mentor A",
+  };
+  const UNPLANNED = {
+    id: "s-new", date: "2026-11-24", planned_date: null, variance_days: null,
+    start_time: "09:30", end_time: "12:30", topic: "Recap", mentor_name: "Mentor A",
+  };
+  const VARIANCE = {
+    sessions: 2, tracked: 1, untracked: 1, on_plan: 0, delayed: 1, ahead: 0,
+    max_delay_days: 14, avg_delay_days: 14, end_slip_days: 14,
+  };
+
+  function mockDrawerApi(variance = VARIANCE) {
+    mockDefaultApi([{ ...PROGRAM, variance }]);
+    const base = api.get.getMockImplementation();
+    api.get.mockImplementation((url) => {
+      if (url === "/programs/p1") {
+        return Promise.resolve({ data: { ...PROGRAM, variance, sessions: [UNPLANNED, LATE] } });
+      }
+      return base(url);
+    });
+  }
+
+  async function openDrawer(user) {
+    await openProgramsTab();
+    await user.click(screen.getByTestId("edit-program-btn"));
+    const drawer = await screen.findByTestId("program-edit-drawer");
+    await waitFor(() => expect(within(drawer).getAllByTestId("session-row")).toHaveLength(2));
+    return drawer;
+  }
+
+  test("program card shows how late the program now ends", async () => {
+    mockDrawerApi();
+    await openProgramsTab();
+    expect(screen.getByTestId("program-variance-p1")).toHaveTextContent("Ending 14 days late");
+  });
+
+  test("drawer shows the variance section and each session's variance", async () => {
+    mockDrawerApi();
+    const user = userEvent.setup();
+    const drawer = await openDrawer(user);
+    expect(within(drawer).getByTestId("variance-end-slip")).toHaveTextContent("14 days late");
+    const badges = within(drawer).getAllByTestId("session-variance");
+    expect(badges.map((b) => b.textContent)).toEqual(["No planned date", "14 days late"]);
+  });
+
+  test("moving a session's date updates its variance straight away", async () => {
+    mockDrawerApi();
+    const user = userEvent.setup();
+    const drawer = await openDrawer(user);
+    const row = within(drawer).getAllByTestId("session-row")[1];
+    const dateInput = within(row).getByDisplayValue("2026-12-01");
+    await user.clear(dateInput);
+    await user.type(dateInput, "2026-11-20");
+    expect(within(row).getByTestId("session-variance")).toHaveTextContent("3 days late");
+  });
+
+  test("saving sends the planned date, and an empty one to clear it", async () => {
+    mockDrawerApi();
+    api.put.mockResolvedValue({ data: {} });
+    const user = userEvent.setup();
+    const drawer = await openDrawer(user);
+    const rows = within(drawer).getAllByTestId("session-row");
+    await user.click(within(rows[1]).getByTestId("save-session-btn"));
+    await waitFor(() => expect(api.put).toHaveBeenCalledWith("/sessions/s-late", expect.objectContaining({
+      date: "2026-12-01", planned_date: "2026-11-17",
+    })));
+    await user.click(within(rows[0]).getByTestId("save-session-btn"));
+    await waitFor(() => expect(api.put).toHaveBeenCalledWith("/sessions/s-new", expect.objectContaining({
+      planned_date: "",
+    })));
+  });
+
+  test("program without planned dates explains how to get variance", async () => {
+    mockDrawerApi({ ...VARIANCE, tracked: 0, untracked: 2, delayed: 0, end_slip_days: null });
+    const user = userEvent.setup();
+    const drawer = await openDrawer(user);
+    expect(within(drawer).getByTestId("variance-empty")).toBeInTheDocument();
+    expect(screen.queryByTestId("program-variance-p1")).toBeNull();
+  });
+});
