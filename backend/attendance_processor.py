@@ -338,8 +338,11 @@ def _review_candidate(en_parts, en_email, p_norm, used):
 def _result_for_match(match, session_minutes, threshold_pct, max_minutes, uncertain):
     present = (match["minutes"] / session_minutes) >= (threshold_pct / 100.0) if session_minutes else False
     # Attentiveness = participant duration / highest duration among all participants,
-    # rounded to whole-percent granularity (no decimal points in the report).
-    attentiveness = round(match["minutes"] / max_minutes, 2) if max_minutes else 0.0
+    # rounded to whole-percent granularity (no decimal points in the report). When a
+    # meeting overran its schedule, max_minutes is capped at the scheduled length but
+    # a participant's own minutes aren't, so cap their share at 100% too: staying on
+    # past the planned end can't make anyone more than fully attentive.
+    attentiveness = round(min(match["minutes"], max_minutes) / max_minutes, 2) if max_minutes else 0.0
     return {
         "present": present,
         "attentiveness": attentiveness,

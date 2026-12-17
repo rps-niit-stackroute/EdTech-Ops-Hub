@@ -327,6 +327,15 @@ class TestAttentivenessRounding:
         results, _ = match_participants(["John Doe"], participants, 90.0, 50, 90.0)
         assert results["John Doe"]["attentiveness"] == 0.74
 
+    def test_attentiveness_never_exceeds_full_when_max_is_capped(self):
+        # The meeting overran: max_minutes was capped to the scheduled 60, but John
+        # stayed 90. He is fully attentive (1.0), not 150%.
+        participants = [{"name": "John Doe", "raw": "John Doe", "minutes": 90.0},
+                        {"name": "Jane Roe", "raw": "Jane Roe", "minutes": 30.0}]
+        results, _ = match_participants(["John Doe", "Jane Roe"], participants, 60.0, 50, 60.0)
+        assert results["John Doe"]["attentiveness"] == 1.0
+        assert results["Jane Roe"]["attentiveness"] == 0.5
+
 
 class TestSheetHelpers:
     def _tracker(self, names, sub_row=2, name_col=2):
@@ -550,6 +559,18 @@ class TestProcessAttendance:
         )
         assert info["session_minutes"] == 60.0
         assert info["capped_by_schedule"] is True
+
+    def test_overrun_never_writes_attentiveness_above_100_percent(self):
+        tracker_bytes = _build_tracker_bytes()
+        out, _, info = process_attendance(
+            tracker_bytes, "Tracker_20thMay.xlsx", _teams_csv(BASIC_EXPORT), "export.csv",
+            "Session 1", "2026-05-22", 75, scheduled_minutes=60,
+        )
+        assert info["avg_attentiveness_pct"] <= 100
+        ws = openpyxl.load_workbook(io.BytesIO(out))["Consolidated Report"]
+        written = [ws.cell(r, c).value for r in range(1, ws.max_row + 1) for c in range(1, ws.max_column + 1)
+                   if isinstance(ws.cell(r, c).value, float)]
+        assert written and max(written) <= 1.0
 
     def test_session_ran_short_uses_actual_not_padded_scheduled_duration(self):
         # Schedule says 120 minutes were planned, but the meeting itself only ran
