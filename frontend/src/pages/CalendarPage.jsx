@@ -2,6 +2,7 @@ import { useEffect, useState, useCallback, useMemo } from "react";
 import { useNavigate } from "react-router-dom";
 import dayjs from "dayjs";
 import { api, PROGRAM_COLORS, buildProgramColorMap } from "@/lib/api";
+import { programLabel, WRAP_NAME } from "@/lib/programs";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import {
@@ -142,7 +143,7 @@ export default function CalendarPage() {
               onClick={() => setView("month")}
               data-testid="view-toggle-month"
               className={`flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-semibold transition-colors ${
-                view === "month" ? "bg-slate-900 text-white" : "text-slate-500 hover:text-slate-900"
+                view === "month" ? "bg-primary text-white" : "text-slate-500 hover:text-slate-900"
               }`}
             >
               <LayoutGrid className="h-3.5 w-3.5" /> Month
@@ -151,7 +152,7 @@ export default function CalendarPage() {
               onClick={() => setView("week")}
               data-testid="view-toggle-week"
               className={`flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-semibold transition-colors ${
-                view === "week" ? "bg-slate-900 text-white" : "text-slate-500 hover:text-slate-900"
+                view === "week" ? "bg-primary text-white" : "text-slate-500 hover:text-slate-900"
               }`}
             >
               <List className="h-3.5 w-3.5" /> Week
@@ -207,7 +208,7 @@ export default function CalendarPage() {
       <div className="mb-4 flex flex-wrap gap-3">
         <FilterSelect label="Team Member" value={fTeam} onChange={setFTeam} options={meta.team_members} testid="filter-team" />
         <FilterSelect label="Program" value={fProgram} onChange={setFProgram}
-          options={meta.programs.map((p) => ({ value: p.id, label: p.name }))} testid="filter-program" />
+          options={meta.programs.map((p) => ({ value: p.id, label: programLabel(p) }))} testid="filter-program" wide />
         <FilterSelect label="Mentor" value={fMentor} onChange={setFMentor} options={meta.mentors} testid="filter-mentor" />
       </div>
 
@@ -281,7 +282,7 @@ export default function CalendarPage() {
             </SheetTitle>
           </SheetHeader>
           <Button
-            className="mt-4 w-full bg-slate-900 hover:bg-slate-800"
+            className="mt-4 w-full"
             onClick={() => nav("/programs?tab=mentors")}
             data-testid="go-manage-unavailability-btn"
           >
@@ -329,7 +330,7 @@ function MonthGrid({ cells, cursor, byDate, todayStr, colorFor, setSelected }) {
               data-testid={d ? `cal-cell-${dateStr}` : undefined}
             >
               {d != null && (
-                <div className={`mb-1 flex h-6 w-6 items-center justify-center rounded-full text-xs font-medium ${isToday ? "bg-slate-900 text-white" : "text-slate-500"}`}>
+                <div className={`mb-1 flex h-6 w-6 items-center justify-center rounded-full text-xs font-medium ${isToday ? "bg-primary text-white" : "text-slate-500"}`}>
                   {d}
                 </div>
               )}
@@ -372,16 +373,16 @@ function WeekAgenda({ weekDays, byDate, todayStr, colorFor, setSelected }) {
         return (
           <Card
             key={dateStr}
-            className={`rounded-md p-4 ${isToday ? "border-slate-900" : "border-slate-200"}`}
+            className={`rounded-md p-4 ${isToday ? "border-primary" : "border-slate-200"}`}
             data-testid={`week-day-${dateStr}`}
           >
             <div className="mb-3 flex items-center gap-2">
-              <span className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-xs font-bold ${isToday ? "bg-slate-900 text-white" : "bg-slate-100 text-slate-600"}`}>
+              <span className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-xs font-bold ${isToday ? "bg-primary text-white" : "bg-slate-100 text-slate-600"}`}>
                 {day.date()}
               </span>
               <span className="font-display text-sm font-bold text-slate-800">{day.format("dddd, D MMM")}</span>
               {isToday && (
-                <span className="rounded-full bg-slate-900 px-2 py-0.5 text-[10px] font-semibold text-white">Today</span>
+                <span className="rounded-full bg-primary px-2 py-0.5 text-[10px] font-semibold text-white">Today</span>
               )}
               <span className="ml-auto text-xs text-slate-400">
                 {items.length} session{items.length === 1 ? "" : "s"}
@@ -441,7 +442,7 @@ function ProgramLegend({ sessions, colorMap }) {
   const programs = useMemo(() => {
     const seen = new Map();
     sessions.forEach((s) => {
-      if (!seen.has(s.program_id)) seen.set(s.program_id, s.program_name);
+      if (!seen.has(s.program_id)) seen.set(s.program_id, programLabel({ name: s.program_name, client: s.client }));
     });
     return [...seen.entries()];
   }, [sessions]);
@@ -466,10 +467,10 @@ function ProgramLegend({ sessions, colorMap }) {
   );
 }
 
-function FilterSelect({ label, value, onChange, options, testid }) {
+function FilterSelect({ label, value, onChange, options, testid, wide }) {
   return (
     <Select value={value} onValueChange={onChange}>
-      <SelectTrigger className="w-[200px] bg-white" data-testid={testid}>
+      <SelectTrigger className={`${WRAP_NAME} max-w-full bg-white ${wide ? "w-[340px]" : "w-[200px]"}`} data-testid={testid}>
         <SelectValue placeholder={label} />
       </SelectTrigger>
       <SelectContent>

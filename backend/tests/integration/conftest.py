@@ -82,3 +82,79 @@ def new_program(admin_client):
     r = admin_client.post("/api/programs", json=payload)
     assert r.status_code == 200, r.text
     return r.json()
+
+
+@pytest.fixture()
+def scheduled_program(admin_client, new_program):
+    """A program that already has a schedule, which every attendance route requires.
+    Its one session is far from the dates the attendance tests use, so it never
+    caps their durations. It has its own mentor, so no two tests clash."""
+    r = admin_client.post("/api/sessions", json={
+        "program_id": new_program["id"], "date": "2026-01-05", "start_time": "10:00",
+        "end_time": "11:00", "mentor_name": f"Mentor {new_program['project_code']}", "topic": "Kickoff"})
+    assert r.status_code == 200, r.text
+    return new_program
+
+
+class SignedIn:
+    """Makes requests as one account through the shared TestClient (Motor allows only one),
+    putting the admin's cookies back after each."""
+    def __init__(self, client, account, cookies):
+        self._client, self.id, self.name, self._cookies = client, account["id"], account["name"], cookies
+
+    def __getattr__(self, method):
+        def call(*args, **kwargs):
+            saved, self._client.cookies = self._client.cookies, self._cookies
+            try:
+                return getattr(self._client, method)(*args, **kwargs)
+            finally:
+                self._client.cookies = saved
+        return call
+
+
+@pytest.fixture(scope="session")
+def make_user(admin_client):
+    def make(name, role="team_member"):
+        username = f"{name.lower()}_{uuid.uuid4().hex[:6]}"
+        r = admin_client.post("/api/users", json={"username": username, "password": "TeamPass123",
+                                                  "name": name, "role": role})
+        assert r.status_code == 200, r.text
+        saved, admin_client.cookies = admin_client.cookies, {}
+        login = admin_client.post("/api/auth/login", json={"username": username, "password": "TeamPass123"})
+        assert login.status_code == 200, login.text
+        cookies, admin_client.cookies = admin_client.cookies, saved
+        return SignedIn(admin_client, r.json(), cookies)
+    return make
+
+
+@pytest.fixture(scope="session")
+def asha(make_user):
+    return make_user("Asha")
+
+
+@pytest.fixture(scope="session")
+def ben(make_user):
+    return make_user("Ben")
+
+
+@pytest.fixture(scope="session")
+def viewer(make_user):
+    return make_user("Vee", role="viewer")
+
+
+@pytest.fixture()
+def make_program(admin_client):
+    """make_program(user, [(date, topic, mentor)]) creates a program as that user, with sessions."""
+    def make(user, sessions=(), **fields):
+        tag = uuid.uuid4().hex[:8]
+        r = user.post("/api/programs", json={"name": f"Prog {tag}", "client": "Client", "project_code": tag,
+                                             "team_member": "", "mentors": [f"First {tag}"], **fields})
+        assert r.status_code == 200, r.text
+        p = r.json()
+        for day, topic, *mentor in sessions:
+            r = user.post("/api/sessions", json={"program_id": p["id"], "date": day, "start_time": "10:00",
+                                                 "end_time": "11:00", "topic": topic,
+                                                 "mentor_name": mentor[0] if mentor else f"M {topic} {tag}"})
+            assert r.status_code == 200, r.text
+        return p
+    return make

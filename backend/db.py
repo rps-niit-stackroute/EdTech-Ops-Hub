@@ -107,7 +107,7 @@ async def seed_if_empty():
         await programs_col.insert_one(doc)
         for s in sessions:
             await sessions_col.insert_one({"id": new_id(), "program_id": pid, **s})
-        # seed two attendance summary records so Health Scores are meaningful
+        # seed two attendance summary records so the attendance figures have something to show
         for k in range(2):
             await db["attendance_records"].insert_one({
                 "id": new_id(), "program_id": pid,

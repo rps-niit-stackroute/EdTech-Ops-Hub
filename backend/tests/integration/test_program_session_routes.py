@@ -1,5 +1,5 @@
 """Integration tests for /api/programs, /api/sessions, /api/availability."""
-from datetime import date
+from datetime import date, timedelta
 
 
 class TestProgramsCrud:
@@ -11,7 +11,6 @@ class TestProgramsCrud:
     def test_create_program(self, admin_client, new_program):
         assert new_program["name"].startswith("IT_Program_")
         assert new_program["session_count"] == 0
-        assert "health" in new_program
 
     def test_get_program_includes_sessions(self, admin_client, new_program):
         r = admin_client.get(f"/api/programs/{new_program['id']}")
@@ -23,10 +22,13 @@ class TestProgramsCrud:
         r = admin_client.get("/api/programs/does-not-exist")
         assert r.status_code == 404
 
-    def test_program_health_endpoint(self, admin_client, new_program):
-        r = admin_client.get(f"/api/programs/{new_program['id']}/health")
-        assert r.status_code == 200
-        assert "score" in r.json()
+    def test_the_list_says_how_far_along_each_program_is(self, admin_client, make_program):
+        today = date.today()
+        p = make_program(admin_client, [((today - timedelta(days=9)).isoformat(), "Module 1"),
+                                        ((today + timedelta(days=9)).isoformat(), "Module 2")])
+        row = next(x for x in admin_client.get("/api/programs").json() if x["id"] == p["id"])
+        assert row["progress"] == {"total": 2, "completed": 0, "missing": 1, "attendance_pct": None,
+                                   "next": {"date": (today + timedelta(days=9)).isoformat(), "start_time": "10:00"}}
 
     def test_update_program(self, admin_client, new_program):
         payload = {

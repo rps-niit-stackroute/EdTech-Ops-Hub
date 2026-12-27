@@ -1,6 +1,5 @@
-"""Unit tests for logic.py's pure/sync helpers — health scoring color bands and
-session-overlap detection. Async DB-backed functions (compute_health, check_availability,
-SOW snapshot/history, Provision CRUD, etc.) need a Mongo test double and are out of
+"""Unit tests for logic.py's pure/sync helpers, such as session-overlap detection.
+Async DB-backed functions (check_availability, SOW snapshot/history, Provision CRUD, etc.) need a Mongo test double and are out of
 scope here."""
 import sys
 from pathlib import Path
@@ -8,20 +7,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import logic
-
-
-class TestHealthColor:
-    def test_green_at_and_above_75(self):
-        assert logic.health_color(75) == "green"
-        assert logic.health_color(100) == "green"
-
-    def test_amber_between_50_and_75(self):
-        assert logic.health_color(50) == "amber"
-        assert logic.health_color(74.9) == "amber"
-
-    def test_red_below_50(self):
-        assert logic.health_color(0) == "red"
-        assert logic.health_color(49.9) == "red"
 
 
 class TestOverlap:

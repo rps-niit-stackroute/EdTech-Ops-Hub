@@ -18,10 +18,11 @@ in sync automatically, with a visible trail of what changed and why.
 ### Feature Overview
 
 **Operations Dashboard**
-- Live KPIs — active programs, sessions this week, active mentors, clashes
-  detected, hours billed this month, average attendance/attentiveness
-- Program health score distribution, sessions-per-week trend, top mentor
-  workload
+- One month at a time, for every program, one client or one program: sessions
+  completed and still to come, missing attendance, average attendance, hours,
+  clashes and mentor workload
+- Every number, chart bar and program opens the sessions behind it
+- The figures follow the same rules as All Programs, so the two always agree
 - A 7-day rolling notification for schedule changes (reschedules/removals)
   and a **separate** notification for cancellations — cancelling a session
   quietly shrinks a SOW rather than just moving it, so it gets its own
@@ -55,7 +56,7 @@ in sync automatically, with a visible trail of what changed and why.
 - Fuzzy name and email matching against the mentor/learner roster
 - Attendance duration capped by the session's actual scheduled time, not a
   stray value from the export
-- Feeds each program's health score automatically
+- Marks the session as completed on the dashboard and in All Programs
 
 **Mentor SOW & Billing**
 - Auto-generated monthly SOW per mentor, computed from actual session
@@ -128,7 +129,7 @@ flowchart TD
 
     S --> Cal["Master Calendar"]
     S --> SOW["Mentor SOW + Provisioning"]
-    S --> Dash["Dashboard KPIs + Health Score"]
+    S --> Dash["Dashboard"]
     S --> Clash["Clash Detection"]
 
     S -->|Cancel| Can["Cancelled session<br/>(record kept)"]
@@ -283,7 +284,7 @@ available at `/docs` when `ENABLE_API_DOCS=true`. Grouped by resource:
 | Auth | `POST /auth/login`, `POST /auth/viewer-login`, `POST /auth/logout`, `GET /auth/me`, `POST /auth/change-password` |
 | Users | `GET/POST /users`, `PUT/DELETE /users/{id}` |
 | Dashboard | `GET /dashboard` |
-| Programs | `GET/POST /programs`, `GET/PUT/DELETE /programs/{id}`, `GET /programs/{id}/health`, `PATCH /programs/{id}/status` |
+| Programs | `GET/POST /programs`, `GET/PUT/DELETE /programs/{id}`, `PATCH /programs/{id}/status` |
 | Schedule Upload | `POST /programs/{id}/schedule`, `POST /programs/{id}/schedule/replace`, `POST /programs/{id}/sessions/bulk` |
 | Sessions | `POST /sessions`, `PUT /sessions/{id}`, `PATCH /sessions/{id}/status` (cancel/restore), `DELETE /sessions/{id}`, `POST /availability/check` |
 | Calendar | `GET /calendar`, `GET /clashes`, `GET /schedule-changes/recent` |

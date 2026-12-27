@@ -6,7 +6,7 @@ from datetime import datetime
 
 from db import db, programs_col, sessions_col
 from audit import audit_csv_bytes
-from logic import attendance_records_col, sow_records_col, sow_snapshots_col
+from logic import attendance_records_col, session_marks_col, sow_records_col, sow_snapshots_col
 
 users_col = db["users"]
 
@@ -34,6 +34,8 @@ async def build_backup(admin_name):
     attendance = await _all(attendance_records_col)
     sow_records = await _all(sow_records_col)
     sow_snapshots = await _all(sow_snapshots_col)
+    session_marks = await _all(session_marks_col)
+    # Personal notes are left out on purpose: they are private to whoever wrote them.
     users = await _all(users_col, exclude_sensitive=True)
     audit_bytes = await audit_csv_bytes()
 
@@ -44,6 +46,7 @@ async def build_backup(admin_name):
         "attendance_records": attendance,
         "sow_records": sow_records,
         "sow_snapshots": sow_snapshots,
+        "session_marks": session_marks,
         "users": users,
     }
 

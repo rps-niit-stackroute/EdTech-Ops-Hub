@@ -6,53 +6,60 @@
 @tailwind utilities;
 
 :root {
-  --background: 210 20% 98%;
-  --foreground: 222 47% 11%;
+  /* The blue in the NIIT logo (#003890) leads: buttons, the chosen tab, table headers. */
+  --background: 216 40% 98%;
+  --foreground: 220 45% 13%;
   --card: 0 0% 100%;
-  --card-foreground: 222 47% 11%;
+  --card-foreground: 220 45% 13%;
   --popover: 0 0% 100%;
-  --popover-foreground: 222 47% 11%;
-  --primary: 222 47% 11%;
-  --primary-foreground: 0 0% 98%;
-  --secondary: 210 40% 96%;
-  --secondary-foreground: 222 47% 11%;
-  --muted: 210 40% 96%;
-  --muted-foreground: 215 16% 47%;
-  --accent: 210 40% 96%;
-  --accent-foreground: 222 47% 11%;
+  --popover-foreground: 220 45% 13%;
+  --primary: 217 100% 28%;
+  --primary-foreground: 0 0% 100%;
+  --secondary: 214 40% 95%;
+  --secondary-foreground: 217 100% 22%;
+  --muted: 214 40% 96%;
+  --muted-foreground: 215 18% 40%;
+  --accent: 216 100% 96%;
+  --accent-foreground: 217 100% 22%;
   --destructive: 0 72% 51%;
   --destructive-foreground: 0 0% 98%;
-  --border: 214 32% 91%;
-  --input: 214 32% 91%;
-  --ring: 222 47% 11%;
+  --border: 214 32% 90%;
+  --input: 214 32% 86%;
+  --ring: 217 78% 50%;
   --radius: 0.5rem;
+  /* The menu, sign-in and workspace screens: the same navy in light and dark. */
+  --nav: 219 70% 14%;
+  /* Charts: checked for colour blindness and against the card behind them. */
+  --chart-1: 212 75% 51%;
+  --chart-2: 20 90% 57%;
+  --chart-3: 213 27% 78%;
+  --chart-grid: 214 32% 91%;
 }
 
 .dark {
-  --background: 222 47% 9%;
+  --background: 220 45% 9%;
   --foreground: 210 40% 96%;
-  --card: 222 40% 13%;
+  --card: 220 40% 14%;
   --card-foreground: 210 40% 96%;
-  --popover: 222 44% 11%;
+  --popover: 220 42% 13%;
   --popover-foreground: 210 40% 96%;
-  /* Every button in this app overrides bg-primary with a hardcoded dark
-     color (bg-slate-900, bg-red-600, ...) rather than using the default
-     variant — so text-primary-foreground needs to stay light here too,
-     not follow shadcn's usual dark-mode inversion, or button text goes
-     dark-on-dark and disappears. */
-  --primary: 210 40% 96%;
-  --primary-foreground: 0 0% 98%;
-  --secondary: 217 33% 18%;
+  --primary: 217 78% 50%;
+  --primary-foreground: 0 0% 100%;
+  --secondary: 218 35% 20%;
   --secondary-foreground: 210 40% 96%;
-  --muted: 217 33% 18%;
-  --muted-foreground: 215 20% 65%;
-  --accent: 217 33% 20%;
+  --muted: 218 35% 19%;
+  --muted-foreground: 215 20% 68%;
+  --accent: 217 45% 23%;
   --accent-foreground: 210 40% 96%;
-  --destructive: 0 63% 31%;
+  --destructive: 0 63% 40%;
   --destructive-foreground: 210 40% 96%;
-  --border: 217 33% 22%;
-  --input: 217 33% 22%;
-  --ring: 213 27% 74%;
+  --border: 217 30% 24%;
+  --input: 217 30% 30%;
+  --ring: 213 90% 70%;
+  --chart-1: 211 84% 56%;
+  --chart-2: 20 80% 52%;
+  --chart-3: 215 18% 45%;
+  --chart-grid: 217 28% 23%;
 }
 
 * {
@@ -72,50 +79,52 @@ body {
 /* The rest of the app (Dashboard, Attendance, Calendar, Programs, SOW, Help,
    Audit Log, Settings) was built with hardcoded slate/white Tailwind utility
    classes rather than the semantic bg-card/text-foreground tokens above.
-   Remapping those specific classes here — scoped to the workspace content
-   only — re-themes every existing page without having to touch each one.
-   The sidebar and login screen are deliberately excluded: they're fixed
-   dark brand chrome, not something the toggle should touch. */
-.dark .app-content .bg-white { background-color: hsl(var(--card)); }
-.dark .app-content .bg-slate-50,
-.dark .app-content .bg-slate-50\/50 { background-color: hsl(var(--muted)); }
-.dark .app-content .bg-slate-100 { background-color: hsl(217 33% 24%); }
-.dark .app-content .border-slate-100,
-.dark .app-content .border-slate-200 { border-color: hsl(var(--border)); }
-.dark .app-content .divide-slate-100 > :not([hidden]) ~ :not([hidden]),
-.dark .app-content .divide-slate-200 > :not([hidden]) ~ :not([hidden]) { border-color: hsl(var(--border)); }
-.dark .app-content .text-slate-900 { color: hsl(210 40% 98%); }
-.dark .app-content .text-slate-800 { color: hsl(210 30% 92%); }
-.dark .app-content .text-slate-700 { color: hsl(210 20% 85%); }
-.dark .app-content .text-slate-600 { color: hsl(215 20% 70%); }
-.dark .app-content .text-slate-500 { color: hsl(215 16% 60%); }
-.dark .app-content .text-slate-400 { color: hsl(215 14% 50%); }
+   Remapping those specific classes here, for the workspace content
+   (and the drawers, dialogs and menus it opens) re-themes every existing page
+   without having to touch each one. The sidebar and login screen are
+   deliberately excluded: they're fixed brand navy, not something the toggle
+   should touch. New code uses the tokens and needs none of this. */
+.dark :is(.app-content, [role="dialog"], [role="alertdialog"]) .bg-white { background-color: hsl(var(--card)); }
+.dark :is(.app-content, [role="dialog"], [role="alertdialog"]) .bg-slate-50,
+.dark :is(.app-content, [role="dialog"], [role="alertdialog"]) .bg-slate-50\/50 { background-color: hsl(var(--muted)); }
+.dark :is(.app-content, [role="dialog"], [role="alertdialog"]) .bg-slate-100,
+.dark :is(.app-content, [role="dialog"], [role="alertdialog"]) .bg-slate-200\/80 { background-color: hsl(217 33% 24%); }
+.dark :is(.app-content, [role="dialog"], [role="alertdialog"]) .border-slate-100,
+.dark :is(.app-content, [role="dialog"], [role="alertdialog"]) .border-slate-200 { border-color: hsl(var(--border)); }
+.dark :is(.app-content, [role="dialog"], [role="alertdialog"]) .divide-slate-100 > :not([hidden]) ~ :not([hidden]),
+.dark :is(.app-content, [role="dialog"], [role="alertdialog"]) .divide-slate-200 > :not([hidden]) ~ :not([hidden]) { border-color: hsl(var(--border)); }
+.dark :is(.app-content, [role="dialog"], [role="alertdialog"]) .text-slate-900 { color: hsl(210 40% 98%); }
+.dark :is(.app-content, [role="dialog"], [role="alertdialog"]) .text-slate-800 { color: hsl(210 30% 92%); }
+.dark :is(.app-content, [role="dialog"], [role="alertdialog"]) .text-slate-700 { color: hsl(210 20% 85%); }
+.dark :is(.app-content, [role="dialog"], [role="alertdialog"]) .text-slate-600 { color: hsl(215 20% 70%); }
+.dark :is(.app-content, [role="dialog"], [role="alertdialog"]) .text-slate-500 { color: hsl(215 16% 60%); }
+.dark :is(.app-content, [role="dialog"], [role="alertdialog"]) .text-slate-400 { color: hsl(215 14% 50%); }
 
 /* Pale semantic alert/callout backgrounds (danger/warning/info cards) assume a
    light page behind them — at full or partial opacity they turn muddy on a
    dark page instead of just going unreadable, so they need their own values
    rather than simply being left alone. */
-.dark .app-content .bg-red-50,
-.dark .app-content .bg-red-50\/40,
-.dark .app-content .bg-red-50\/50,
-.dark .app-content .bg-red-50\/60 { background-color: hsl(0 45% 18%); }
-.dark .app-content .bg-amber-50 { background-color: hsl(38 45% 16%); }
-.dark .app-content .bg-emerald-50 { background-color: hsl(160 40% 14%); }
-.dark .app-content .bg-blue-50,
-.dark .app-content .bg-blue-50\/50 { background-color: hsl(213 45% 16%); }
-.dark .app-content .text-red-600,
-.dark .app-content .text-red-700 { color: hsl(0 91% 75%); }
-.dark .app-content .text-amber-700,
-.dark .app-content .text-amber-800 { color: hsl(38 92% 68%); }
-.dark .app-content .text-emerald-600,
-.dark .app-content .text-emerald-700 { color: hsl(160 84% 62%); }
-.dark .app-content .text-blue-600,
-.dark .app-content .text-blue-700 { color: hsl(213 94% 72%); }
-.dark .app-content .border-red-200,
-.dark .app-content .border-red-300 { border-color: hsl(0 40% 30%); }
-.dark .app-content .border-amber-200,
-.dark .app-content .border-amber-300 { border-color: hsl(38 40% 28%); }
-.dark .app-content .border-green-200 { border-color: hsl(142 30% 26%); }
+.dark :is(.app-content, [role="dialog"], [role="alertdialog"]) .bg-red-50,
+.dark :is(.app-content, [role="dialog"], [role="alertdialog"]) .bg-red-50\/40,
+.dark :is(.app-content, [role="dialog"], [role="alertdialog"]) .bg-red-50\/50,
+.dark :is(.app-content, [role="dialog"], [role="alertdialog"]) .bg-red-50\/60 { background-color: hsl(0 45% 18%); }
+.dark :is(.app-content, [role="dialog"], [role="alertdialog"]) .bg-amber-50 { background-color: hsl(38 45% 16%); }
+.dark :is(.app-content, [role="dialog"], [role="alertdialog"]) .bg-emerald-50 { background-color: hsl(160 40% 14%); }
+.dark :is(.app-content, [role="dialog"], [role="alertdialog"]) .bg-blue-50,
+.dark :is(.app-content, [role="dialog"], [role="alertdialog"]) .bg-blue-50\/50 { background-color: hsl(213 45% 16%); }
+.dark :is(.app-content, [role="dialog"], [role="alertdialog"]) .text-red-600,
+.dark :is(.app-content, [role="dialog"], [role="alertdialog"]) .text-red-700 { color: hsl(0 91% 75%); }
+.dark :is(.app-content, [role="dialog"], [role="alertdialog"]) .text-amber-700,
+.dark :is(.app-content, [role="dialog"], [role="alertdialog"]) .text-amber-800 { color: hsl(38 92% 68%); }
+.dark :is(.app-content, [role="dialog"], [role="alertdialog"]) .text-emerald-600,
+.dark :is(.app-content, [role="dialog"], [role="alertdialog"]) .text-emerald-700 { color: hsl(160 84% 62%); }
+.dark :is(.app-content, [role="dialog"], [role="alertdialog"]) .text-blue-600,
+.dark :is(.app-content, [role="dialog"], [role="alertdialog"]) .text-blue-700 { color: hsl(213 94% 72%); }
+.dark :is(.app-content, [role="dialog"], [role="alertdialog"]) .border-red-200,
+.dark :is(.app-content, [role="dialog"], [role="alertdialog"]) .border-red-300 { border-color: hsl(0 40% 30%); }
+.dark :is(.app-content, [role="dialog"], [role="alertdialog"]) .border-amber-200,
+.dark :is(.app-content, [role="dialog"], [role="alertdialog"]) .border-amber-300 { border-color: hsl(38 40% 28%); }
+.dark :is(.app-content, [role="dialog"], [role="alertdialog"]) .border-green-200 { border-color: hsl(142 30% 26%); }
 
 .font-display {
   font-family: 'Satoshi', 'Inter', sans-serif;
@@ -147,5 +156,6 @@ body {
 .dark ::-webkit-scrollbar-thumb { background: #475569; }
 .dark ::-webkit-scrollbar-thumb:hover { background: #64748b; }
 
-.fade-in { animation: fadeIn 0.35s ease-out; }
+.fade-in { animation: fadeIn 0.25s ease-out; }
+@media (prefers-reduced-motion: reduce) { .fade-in, .pulse-dot { animation: none; } }
 @keyframes fadeIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }

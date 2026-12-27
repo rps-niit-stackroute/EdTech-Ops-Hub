@@ -3,34 +3,26 @@ import { api } from "@/lib/api";
 import { toast } from "sonner";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Slider } from "@/components/ui/slider";
 import { Checkbox } from "@/components/ui/checkbox";
-import {
-  Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
-} from "@/components/ui/select";
 import {
   FileSpreadsheet, Loader2, Download, CheckCircle2, XCircle, RotateCcw, GraduationCap, MessageSquareText,
 } from "lucide-react";
 import {
   FileDrop, extractErrorMessage, downloadBlob, Stat, FeedbackSummary,
 } from "@/components/AttendanceShared";
+import ProgramPicker, { useProgramPick } from "@/components/ProgramPicker";
+import SessionChoice, { SavedNotes, useAttendanceSessions } from "@/components/SessionChoice";
+import ThresholdControl, { useThreshold } from "@/components/ThresholdControl";
+import { fmtDate } from "@/lib/dates";
+import { EMPTY_ROW, resolveRows } from "@/lib/sessionPick";
 
 // Nuveda LMS attendance -> the same consolidated tracker the Teams flows produce.
 // One Nuveda report holds every session of the delivery so far, so the file is
 // previewed first: sessions the tracker already has are left unticked.
 
-function fmtDate(iso) {
-  const [y, m, d] = iso.split("-").map(Number);
-  return new Date(Date.UTC(y, m - 1, d)).toLocaleDateString("en-GB", {
-    day: "2-digit", month: "short", year: "numeric", timeZone: "UTC",
-  });
-}
-
-function SessionPicker({ sessions, picked, setPicked }) {
-  const toggle = (key, on) => setPicked((p) => ({ ...p, [key]: { ...p[key], on } }));
-  const rename = (key, name) => setPicked((p) => ({ ...p, [key]: { ...p[key], name } }));
+function SessionPicker({ sessions, picked, setPicked, resolved, list }) {
+  const change = (key, patch) => setPicked((p) => ({ ...p, [key]: { ...p[key], ...patch } }));
   const newCount = sessions.filter((s) => !s.already_in_tracker).length;
   return (
     <div data-testid="nuveda-session-list">
@@ -53,7 +45,7 @@ function SessionPicker({ sessions, picked, setPicked }) {
             >
               <Checkbox
                 checked={!!row.on}
-                onCheckedChange={(v) => toggle(s.key, !!v)}
+                onCheckedChange={(v) => change(s.key, { on: !!v })}
                 aria-label={`Add ${s.title}`}
                 data-testid="nuveda-session-check"
               />
@@ -61,13 +53,7 @@ function SessionPicker({ sessions, picked, setPicked }) {
                 {fmtDate(s.date)}
                 <div className="text-[10px] text-slate-400">{s.start}–{s.end}</div>
               </div>
-              <Input
-                className="h-8 min-w-[10rem] flex-1 text-xs"
-                value={row.name ?? ""}
-                onChange={(e) => rename(s.key, e.target.value)}
-                disabled={!row.on}
-                data-testid="nuveda-session-name"
-              />
+              <div className="min-w-[10rem] flex-1 truncate text-xs text-slate-700" title={s.title}>{s.title}</div>
               <span className="w-20 shrink-0 text-right text-[11px] text-slate-500">{s.logged_in} logged in</span>
               {s.already_in_tracker && (
                 <span
@@ -77,13 +63,24 @@ function SessionPicker({ sessions, picked, setPicked }) {
                   In tracker
                 </span>
               )}
+              {row.on && (
+                <div className="w-full pl-6">
+                  <SessionChoice
+                    id="nuveda"
+                    row={row}
+                    resolved={resolved[s.key]}
+                    list={list}
+                    onChange={(patch) => change(s.key, patch.ref === "extra" ? { ...patch, name: s.title } : patch)}
+                  />
+                </div>
+              )}
             </div>
           );
         })}
       </div>
       <p className="mt-1 text-[11px] text-slate-400">
-        Sessions already in the tracker are unticked so they aren&apos;t added twice. The column name comes from the
-        program schedule when a program is selected, otherwise from Nuveda&apos;s session title.
+        Each one is matched to the program&apos;s schedule by date. Sessions already in the tracker are unticked;
+        tick one to replace it.
       </p>
     </div>
   );
@@ -109,6 +106,7 @@ function DaySummary({ d }) {
         <Stat label="Present" value={d.present} className="text-green-600" />
         <Stat label="Absent" value={d.absent} className="text-red-600" />
       </div>
+      <SavedNotes d={d} />
       <NameList
         tone="red"
         testid="nuveda-day-yes-short"
@@ -141,22 +139,19 @@ function DaySummary({ d }) {
 export default function NuvedaAttendance() {
   const [tracker, setTracker] = useState(null);
   const [report, setReport] = useState(null);
-  const [programs, setPrograms] = useState([]);
-  const [programId, setProgramId] = useState("");
+  const pick = useProgramPick();
+  const { programId, setProgramId } = pick;
   const [feedback, setFeedback] = useState(null);
-  const [threshold, setThreshold] = useState(50);
+  const cutoff = useThreshold(pick);
+  const list = useAttendanceSessions(pick);
   const [preview, setPreview] = useState(null);
-  const [picked, setPicked] = useState({}); // key -> {on, name}
+  const [picked, setPicked] = useState({}); // key -> {on} + EMPTY_ROW
   const [previewing, setPreviewing] = useState(false);
   const [previewError, setPreviewError] = useState("");
   const [status, setStatus] = useState("idle"); // idle | loading | success | error
   const [result, setResult] = useState(null);
   const [errorMsg, setErrorMsg] = useState("");
   const [blobUrl, setBlobUrl] = useState(null);
-
-  useEffect(() => {
-    api.get("/meta").then((r) => setPrograms(r.data.programs || [])).catch(() => {});
-  }, []);
 
   // Re-read the report whenever it, the tracker or the program changes: each one
   // changes which sessions are new or what they'd be called.
@@ -178,7 +173,7 @@ export default function NuvedaAttendance() {
         if (cancelled) return;
         setPreview(r.data);
         setPicked(Object.fromEntries(r.data.sessions.map((s) => [
-          s.key, { on: !s.already_in_tracker, name: s.suggested_name },
+          s.key, { ...EMPTY_ROW, on: !s.already_in_tracker, fileDate: s.date },
         ])));
       })
       .catch((e) => {
@@ -192,9 +187,10 @@ export default function NuvedaAttendance() {
   }, [report, tracker, programId]);
 
   const chosen = (preview?.sessions || []).filter((s) => picked[s.key]?.on);
-  const namesOk = chosen.every((s) => (picked[s.key]?.name || "").trim());
-  const ready = tracker && report && preview && (chosen.length > 0 || feedback) && namesOk
-    && (!feedback || programId);
+  const matched = resolveRows(chosen.map((s) => picked[s.key]), list.sessions);
+  const resolved = Object.fromEntries(chosen.map((s, i) => [s.key, matched[i]]));
+  const matchedOk = matched.every((m) => m.ready);
+  const ready = pick.ready && tracker && report && preview && (chosen.length > 0 || feedback) && matchedOk;
 
   const reset = () => {
     setStatus("idle");
@@ -204,15 +200,15 @@ export default function NuvedaAttendance() {
     setReport(null);
     setFeedback(null);
     setProgramId("");
-    setThreshold(50);
+    cutoff.reset();
     if (blobUrl) URL.revokeObjectURL(blobUrl);
     setBlobUrl(null);
   };
 
   const submit = async () => {
     if (!ready) {
-      if (feedback && !programId) toast.error("Select a program so feedback can be matched against its schedule.");
-      else if (!namesOk) toast.error("Give every ticked session a name.");
+      if (!pick.ready) toast.error("Select a program with a schedule first.");
+      else if (!matchedOk) toast.error("Match every ticked session to the schedule.");
       else toast.error("Add the tracker and the Nuveda report, and tick at least one session.");
       return;
     }
@@ -223,10 +219,13 @@ export default function NuvedaAttendance() {
     fd.append("report", report);
     chosen.forEach((s) => {
       fd.append("session_keys", s.key);
-      fd.append("session_names", picked[s.key].name.trim());
+      fd.append("session_names", resolved[s.key].name);
+      fd.append("session_dates", resolved[s.key].date);
+      fd.append("schedule_refs", resolved[s.key].ref);
+      fd.append("replaces", resolved[s.key].replace ? "1" : "");
     });
-    fd.append("threshold", String(threshold));
-    if (programId) fd.append("program_id", programId);
+    fd.append("threshold", String(cutoff.threshold));
+    fd.append("program_id", programId);
     if (feedback) fd.append("feedback", feedback);
     try {
       const res = await api.post("/attendance/nuveda", fd, { responseType: "blob" });
@@ -235,11 +234,14 @@ export default function NuvedaAttendance() {
       setBlobUrl(URL.createObjectURL(res.data));
       setResult({ ...info, fname });
       setStatus("success");
+      setPicked((p) => ({ ...p, ...Object.fromEntries(chosen.map((s) => [s.key, { ...p[s.key], done: true, replace: false }])) }));
+      list.reload();
       toast.success(`${info.sessions_processed} Nuveda session(s) added to the tracker.`);
     } catch (e) {
       const msg = await extractErrorMessage(e, "Processing failed.");
       setErrorMsg(msg);
       setStatus("error");
+      list.reload();
       toast.error(msg);
     }
   };
@@ -248,21 +250,11 @@ export default function NuvedaAttendance() {
     <div className="grid grid-cols-1 gap-6 lg:grid-cols-5" data-testid="nuveda-attendance">
       <Card className="rounded-md border-slate-200 p-6 lg:col-span-3">
         <div className="space-y-5">
-          <div>
-            <Label className="label-caps">Program</Label>
-            <Select value={programId} onValueChange={setProgramId}>
-              <SelectTrigger className="mt-2" data-testid="nuveda-program-select">
-                <SelectValue placeholder="Select the program this report belongs to" />
-              </SelectTrigger>
-              <SelectContent>
-                {programs.map((p) => <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}
-              </SelectContent>
-            </Select>
-            <p className="mt-1 text-[11px] text-slate-400">
-              Names each session column from the program schedule, feeds the program&apos;s health score, and is
-              needed for the feedback export below.
-            </p>
-          </div>
+          <ProgramPicker
+            pick={pick}
+            testid="nuveda-program-select"
+            hint="Matches each session to the program's schedule and saves the attendance to the program's records."
+          />
 
           <FileDrop
             id="nuveda-tracker-file"
@@ -290,7 +282,7 @@ export default function NuvedaAttendance() {
             <p className="text-xs text-red-600" data-testid="nuveda-preview-error">{previewError}</p>
           )}
           {preview && !previewing && (
-            <SessionPicker sessions={preview.sessions} picked={picked} setPicked={setPicked} />
+            <SessionPicker sessions={preview.sessions} picked={picked} setPicked={setPicked} resolved={resolved} list={list} />
           )}
 
           <div className="rounded-md border border-slate-200 p-4">
@@ -314,30 +306,13 @@ export default function NuvedaAttendance() {
             </div>
           </div>
 
-          <div>
-            <div className="flex items-center justify-between">
-              <Label className="label-caps">Attendance Threshold</Label>
-              <span className="font-mono-data text-sm font-semibold text-blue-600" data-testid="nuveda-threshold-value">
-                {threshold}%
-              </span>
-            </div>
-            <Slider
-              className="mt-4"
-              min={0}
-              max={100}
-              step={5}
-              value={[threshold]}
-              onValueChange={(v) => setThreshold(v[0])}
-              data-testid="nuveda-threshold-slider"
-            />
-            <p className="mt-2 text-xs text-slate-400">
-              Present = logged-in time inside the session&apos;s start and end, with every re-join added up, at
-              least this share of the session. Nuveda&apos;s own Yes/No isn&apos;t used.
-            </p>
-          </div>
+          <ThresholdControl pick={pick} control={cutoff} id="nuveda">
+            Present = logged-in time inside the session&apos;s start and end, with every re-join added up, at
+            least this share of the session. Nuveda&apos;s own Yes/No isn&apos;t used.
+          </ThresholdControl>
 
           <Button
-            className="w-full bg-slate-900 hover:bg-slate-800"
+            className="w-full"
             onClick={submit}
             disabled={status === "loading" || !ready}
             data-testid="nuveda-process-btn"
@@ -417,7 +392,8 @@ export default function NuvedaAttendance() {
               <span className="font-semibold">Processing failed</span>
             </div>
             <p className="mt-2 text-sm text-red-600">{errorMsg}</p>
-            <Button variant="outline" className="mt-4 w-full" onClick={reset}>
+            <p className="mt-2 text-xs text-slate-500">Nothing was saved. Your files and choices are still there.</p>
+            <Button variant="outline" className="mt-4 w-full" onClick={() => setStatus("idle")}>
               <RotateCcw className="mr-2 h-4 w-4" /> Try again
             </Button>
           </Card>

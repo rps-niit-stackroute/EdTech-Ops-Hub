@@ -4,6 +4,7 @@ import json
 from urllib.parse import unquote
 
 import openpyxl
+import pytest
 
 XLSX_CT = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
@@ -38,13 +39,13 @@ def _tracker_bytes():
 
 
 class TestAttendanceUpdate:
-    def test_single_session_update(self, admin_client, new_program):
+    def test_single_session_update(self, admin_client, scheduled_program):
         files = {
             "tracker": ("tracker_01stSep.xlsx", _tracker_bytes(), XLSX_CT),
             "teams": ("teams.csv", _teams_bytes(), "text/csv"),
         }
         data = {"session_name": "IT Session", "session_date": "2026-09-01", "threshold": "50",
-                "program_id": new_program["id"]}
+                "program_id": scheduled_program["id"]}
         r = admin_client.post("/api/attendance/update", files=files, data=data)
         assert r.status_code == 200, r.text
         assert "spreadsheetml" in r.headers["content-type"]
@@ -69,12 +70,12 @@ class TestAttendanceUpdate:
         assert r.status_code == 200
         assert r.json()["session_date"] is None
 
-    def test_session_duration_capped_by_matching_scheduled_session(self, admin_client, new_program):
+    def test_session_duration_capped_by_matching_scheduled_session(self, admin_client, scheduled_program):
         # TEAMS_EXPORT_TEXT reports a 1h (60 min) meeting, but the schedule for this
         # exact program+date only planned 30 minutes — the response must show the
         # capped, scheduled duration was actually used, not the longer Teams one.
         admin_client.post("/api/sessions", json={
-            "program_id": new_program["id"], "date": "2026-09-01",
+            "program_id": scheduled_program["id"], "date": "2026-09-01",
             "start_time": "10:00", "end_time": "10:30", "mentor_name": "IT_Mentor_A", "topic": "Capped",
         })
         files = {
@@ -82,14 +83,14 @@ class TestAttendanceUpdate:
             "teams": ("teams.csv", _teams_bytes(), "text/csv"),
         }
         data = {"session_name": "IT Session", "session_date": "2026-09-01", "threshold": "50",
-                "program_id": new_program["id"]}
+                "program_id": scheduled_program["id"]}
         r = admin_client.post("/api/attendance/update", files=files, data=data)
         assert r.status_code == 200, r.text
         info = json.loads(unquote(r.headers["x-process-info"]))
         assert info["session_minutes"] == 30.0
         assert info["capped_by_schedule"] is True
 
-    def test_no_scheduled_session_uses_teams_duration_uncapped(self, admin_client, new_program):
+    def test_no_scheduled_session_uses_teams_duration_uncapped(self, admin_client, scheduled_program):
         # No session exists for this program on this date, so it must fall back to
         # the Teams export's own reported duration, unchanged.
         files = {
@@ -97,27 +98,27 @@ class TestAttendanceUpdate:
             "teams": ("teams.csv", _teams_bytes(), "text/csv"),
         }
         data = {"session_name": "IT Session", "session_date": "2026-09-01", "threshold": "50",
-                "program_id": new_program["id"]}
+                "program_id": scheduled_program["id"]}
         r = admin_client.post("/api/attendance/update", files=files, data=data)
         assert r.status_code == 200, r.text
         info = json.loads(unquote(r.headers["x-process-info"]))
         assert info["session_minutes"] == 60.0
         assert info["capped_by_schedule"] is False
 
-    def test_avg_attendance_pct_whole_number_in_response(self, admin_client, new_program):
+    def test_avg_attendance_pct_whole_number_in_response(self, admin_client, scheduled_program):
         files = {
             "tracker": ("tracker_01stSep.xlsx", _tracker_bytes(), XLSX_CT),
             "teams": ("teams.csv", _teams_bytes(), "text/csv"),
         }
         data = {"session_name": "IT Session", "session_date": "2026-09-01", "threshold": "50",
-                "program_id": new_program["id"]}
+                "program_id": scheduled_program["id"]}
         r = admin_client.post("/api/attendance/update", files=files, data=data)
         info = json.loads(unquote(r.headers["x-process-info"]))
         assert info["avg_attendance_pct"] == int(info["avg_attendance_pct"])
 
 
 class TestAttendanceBatch:
-    def test_batch_update_two_sessions(self, admin_client):
+    def test_batch_update_two_sessions(self, admin_client, scheduled_program):
         files = [
             ("teams_files", ("d1.csv", _teams_bytes(), "text/csv")),
             ("teams_files", ("d2.csv", _teams_bytes(), "text/csv")),
@@ -126,7 +127,7 @@ class TestAttendanceBatch:
         data = {
             "session_names": ["Day 1", "Day 2"],
             "session_dates": ["2026-09-01", "2026-09-02"],
-            "threshold": "50",
+            "threshold": "50", "program_id": scheduled_program["id"],
         }
         r = admin_client.post("/api/attendance/update-batch", files=files, data=data)
         assert r.status_code == 200, r.text
@@ -144,16 +145,6 @@ class TestAttendanceBatch:
             ("tracker", ("tracker.xlsx", _tracker_bytes(), XLSX_CT)),
         ]
         data = {"session_names": ["Only One Name"], "session_dates": ["2026-09-01", "2026-09-02"]}
-        r = admin_client.post("/api/attendance/update-batch", files=files, data=data)
-        assert r.status_code == 400
-
-    def test_batch_feedback_without_program_id_rejected(self, admin_client):
-        files = [
-            ("teams_files", ("d1.csv", _teams_bytes(), "text/csv")),
-            ("tracker", ("tracker.xlsx", _tracker_bytes(), XLSX_CT)),
-            ("feedback", ("feedback.xlsx", _tracker_bytes(), XLSX_CT)),
-        ]
-        data = {"session_names": ["Day 1"], "session_dates": ["2026-09-01"]}
         r = admin_client.post("/api/attendance/update-batch", files=files, data=data)
         assert r.status_code == 400
 
@@ -180,6 +171,58 @@ def _feedback_export_bytes():
     return buf.getvalue()
 
 
+class TestProgramAndScheduleRequired:
+    """No attendance route runs without a program whose schedule is in the tool."""
+
+    def _calls(self):
+        teams, tracker = ("t.csv", _teams_bytes(), "text/csv"), ("tracker.xlsx", _tracker_bytes(), XLSX_CT)
+        report = ("n.xlsx", _tracker_bytes(), XLSX_CT)
+        return {
+            "update": ({"tracker": tracker, "teams": teams},
+                       {"session_name": "S", "session_date": "2026-09-01"}),
+            "update-batch": ({"tracker": tracker, "teams_files": teams},
+                             {"session_names": ["S"], "session_dates": ["2026-09-01"]}),
+            "feedback-only": ({"tracker": tracker, "feedback": report}, {}),
+            "nuveda": ({"tracker": tracker, "report": report}, {}),
+        }
+
+    @pytest.mark.parametrize("route", ["update", "update-batch", "feedback-only", "nuveda"])
+    def test_blocked_without_program_schedule_or_real_program(self, admin_client, new_program, route):
+        files, data = self._calls()[route]
+        url = f"/api/attendance/{route}"
+        r = admin_client.post(url, files=files, data=data)
+        assert (r.status_code, r.json()["detail"][:22]) == (400, "Select a program first")
+
+        r = admin_client.post(url, files=files, data={**data, "program_id": new_program["id"]})
+        assert r.status_code == 400
+        assert f"{new_program['name']} has no schedule yet" in r.json()["detail"]
+
+        r = admin_client.post(url, files=files, data={**data, "program_id": "nope"})
+        assert r.status_code == 404
+
+    def test_a_schedule_with_only_cancelled_sessions_does_not_count(self, admin_client, scheduled_program):
+        pid = scheduled_program["id"]
+        sid = admin_client.get(f"/api/programs/{pid}").json()["sessions"][0]["id"]
+
+        def has_schedule():
+            return next(p for p in admin_client.get("/api/meta").json()["programs"] if p["id"] == pid)["has_schedule"]
+
+        assert has_schedule() is True
+        assert admin_client.patch(f"/api/sessions/{sid}/status", json={"status": "cancelled"}).status_code == 200
+        assert has_schedule() is False
+        files, data = self._calls()["update"]
+        r = admin_client.post("/api/attendance/update", files=files, data={**data, "program_id": pid})
+        assert r.status_code == 400
+
+    def test_a_processed_day_is_saved_to_the_program(self, admin_client, scheduled_program):
+        files, data = self._calls()["update"]
+        r = admin_client.post("/api/attendance/update", files=files,
+                              data={**data, "program_id": scheduled_program["id"]})
+        assert r.status_code == 200, r.text
+        sessions = admin_client.get(f"/api/programs/{scheduled_program['id']}/attendance-sessions").json()["sessions"]
+        assert any(s["saved"] for s in sessions)
+
+
 class TestFeedbackOnly:
     def test_feedback_only_needs_a_program(self, admin_client):
         files = {
@@ -188,6 +231,7 @@ class TestFeedbackOnly:
         }
         r = admin_client.post("/api/attendance/feedback-only", files=files)
         assert r.status_code == 400
+        assert "Select a program" in r.json()["detail"]
 
     def test_feedback_only_consolidates_without_any_teams_file(self, admin_client, new_program):
         # give the program a session on the feedback date so the row can be matched

@@ -1,14 +1,20 @@
-import { useEffect, useState, useCallback, useMemo } from "react";
+import { useEffect, useState, useCallback, useMemo, useRef } from "react";
 import { useSearchParams } from "react-router-dom";
 import dayjs from "dayjs";
 import { api, PROGRAM_COLORS, buildProgramColorMap } from "@/lib/api";
+import { useAuth } from "@/context/AuthContext";
+import { OwnerEditor, OwnerFields, useAccounts } from "@/components/OwnerFields";
+import { fmtDate } from "@/lib/dates";
+import { errorText } from "@/lib/errors";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
-import HealthBadge from "@/components/HealthBadge";
+import ProgressBar from "@/components/design/ProgressBar";
+import EmptyState from "@/components/design/EmptyState";
+import { CardsSkeleton } from "@/components/design/Skeletons";
 import ScheduleVariance, { VarianceBadge, EndSlipBadge } from "@/components/ScheduleVariance";
 import { varianceDays } from "@/lib/variance";
 import MentorInput, { mentorSuggestions } from "@/components/MentorInput";
@@ -22,11 +28,14 @@ import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
+import {
+  Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
+} from "@/components/ui/select";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import {
   Plus, Pencil, Trash2, X, Loader2, Users, Hash, Building2, FolderKanban,
   Upload, Save, CalendarPlus, CheckCircle2, AlertTriangle, SkipForward, Archive, RotateCcw,
-  UserPlus, CalendarOff, Ban,
+  UserPlus, UserCheck, CalendarOff, Ban, CalendarClock, Search,
 } from "lucide-react";
 
 // Live mentor availability hook for a single session draft
@@ -120,7 +129,7 @@ function SessionRow({ s, onChange, onSave, onDelete, onToggleCancel, mentors }) 
               <Button size="sm" variant="ghost" className="h-7 text-xs text-red-500 hover:text-red-600" onClick={onDelete}>
                 <Trash2 className="mr-1 h-3 w-3" /> Delete
               </Button>
-              <Button size="sm" disabled={blocked} className="h-7 bg-slate-900 text-xs hover:bg-slate-800 disabled:opacity-50" onClick={onSave} data-testid="save-session-btn">
+              <Button size="sm" disabled={blocked} className="h-7 text-xs disabled:opacity-50" onClick={onSave} data-testid="save-session-btn">
                 <Save className="mr-1 h-3 w-3" /> Save
               </Button>
             </>
@@ -198,7 +207,7 @@ function ScheduleResolver({ data, onDone, onClose, mentors }) {
         </div>
         <DialogFooter>
           <Button variant="outline" onClick={onClose}>Cancel</Button>
-          <Button className="bg-slate-900 hover:bg-slate-800" onClick={commit} disabled={committing} data-testid="schedule-commit-btn">
+          <Button onClick={commit} disabled={committing} data-testid="schedule-commit-btn">
             {committing ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <CheckCircle2 className="mr-2 h-4 w-4" />}
             Commit Schedule
           </Button>
@@ -260,9 +269,9 @@ function TagInput({ tags, onChange, testid, mentors = [] }) {
   );
 }
 
-const EMPTY = { name: "", client: "", project_code: "", team_member: "", mentors: [], status: "active" };
+const EMPTY = { name: "", client: "", project_code: "", team_member: "", mentors: [], status: "active", attendance_threshold: 50 };
 
-function ProgramForm({ initial, onSubmit, submitting, scheduleFile, setScheduleFile, showUpload, mentors = [] }) {
+function ProgramForm({ initial, onSubmit, submitting, scheduleFile, setScheduleFile, showUpload, mentors = [], ownerField }) {
   const [form, setForm] = useState(initial || EMPTY);
   const set = (k, v) => setForm((f) => ({ ...f, [k]: v }));
   return (
@@ -276,11 +285,18 @@ function ProgramForm({ initial, onSubmit, submitting, scheduleFile, setScheduleF
       <Field label="Project Code * (used in SOW)">
         <Input className="font-mono-data" value={form.project_code} onChange={(e) => set("project_code", e.target.value)} data-testid="program-code-input" />
       </Field>
-      <Field label="Team Member / Owner *">
-        <Input value={form.team_member} onChange={(e) => set("team_member", e.target.value)} data-testid="program-owner-input" />
-      </Field>
+      {ownerField ? ownerField(form, setForm) : (
+        <Field label="Team Member / Owner *">
+          <Input value={form.team_member} onChange={(e) => set("team_member", e.target.value)} data-testid="program-owner-input" />
+        </Field>
+      )}
       <Field label="Mentor Names">
         <TagInput tags={form.mentors} onChange={(v) => set("mentors", v)} testid="program-mentor-input" mentors={mentors} />
+      </Field>
+      <Field label="Attendance cut-off (%)">
+        <Input type="number" min={0} max={100} className="font-mono-data" value={form.attendance_threshold}
+          onChange={(e) => set("attendance_threshold", e.target.value)} data-testid="program-threshold-input" />
+        <p className="mt-1 text-[11px] text-slate-500">Someone who attends at least this share of a session is marked present.</p>
       </Field>
       {showUpload && (
         <Field label="Upload Schedule Excel (optional)">
@@ -293,15 +309,20 @@ function ProgramForm({ initial, onSubmit, submitting, scheduleFile, setScheduleF
         </Field>
       )}
       <Button
-        className="w-full bg-slate-900 hover:bg-slate-800"
+        className="w-full"
         disabled={submitting}
         data-testid="program-save-btn"
         onClick={() => {
-          if (!form.name || !form.client || !form.project_code || !form.team_member) {
+          if (!form.name || !form.client || !form.project_code || (!ownerField && !form.team_member)) {
             toast.error("Name, Client, Project Code and Owner are required.");
             return;
           }
-          onSubmit(form);
+          const cutoff = Number(form.attendance_threshold);
+          if (form.attendance_threshold === "" || !Number.isInteger(cutoff) || cutoff < 0 || cutoff > 100) {
+            toast.error("The attendance cut-off has to be a whole number from 0 to 100.");
+            return;
+          }
+          onSubmit({ ...form, attendance_threshold: cutoff });
         }}
       >
         {submitting ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Save className="mr-2 h-4 w-4" />}
@@ -321,6 +342,7 @@ function Field({ label, children }) {
 }
 
 function EditDrawer({ programId, open, onOpenChange, onChanged, mentors }) {
+  const isAdmin = useAuth()?.user?.role === "admin";
   const [detail, setDetail] = useState(null);
   const [loading, setLoading] = useState(false);
   const [reuploadFile, setReuploadFile] = useState(null);
@@ -356,17 +378,21 @@ function EditDrawer({ programId, open, onOpenChange, onChanged, mentors }) {
         setReuploadResolver({ programId, clean: r.data.clean, conflicts: r.data.conflicts });
       }
     } catch (e) {
-      toast.error(e.response?.data?.detail || "Failed to re-upload schedule.");
+      toast.error(errorText(e, "Failed to re-upload schedule."));
     } finally {
       setReuploading(false);
     }
   };
 
   const saveProgram = async (form) => {
-    await api.put(`/programs/${programId}`, form);
-    toast.success("Program updated.");
-    onChanged();
-    load();
+    try {
+      await api.put(`/programs/${programId}`, form);
+      toast.success("Program updated.");
+      onChanged();
+      load();
+    } catch (e) {
+      toast.error(errorText(e, "Could not save the program."));
+    }
   };
 
   const updateSession = (sid, patch) => {
@@ -386,7 +412,7 @@ function EditDrawer({ programId, open, onOpenChange, onChanged, mentors }) {
       // server's date-sorted order instead of staying wherever it was.
       load();
     } catch (e) {
-      toast.error(e.response?.data?.detail || "Could not save session.");
+      toast.error(errorText(e, "Could not save session."));
     }
   };
   const deleteSession = async (sid) => {
@@ -406,7 +432,7 @@ function EditDrawer({ programId, open, onOpenChange, onChanged, mentors }) {
       toast.success(status === "cancelled" ? "Session cancelled." : "Session restored.");
       onChanged();
     } catch (e) {
-      toast.error(e.response?.data?.detail || "Could not update the session's status.");
+      toast.error(errorText(e, "Could not update the session's status."));
     }
   };
   const addSession = async () => {
@@ -414,14 +440,15 @@ function EditDrawer({ programId, open, onOpenChange, onChanged, mentors }) {
       await api.post(`/sessions`, {
         program_id: programId, date: new Date().toISOString().slice(0, 10),
         start_time: "10:00", end_time: "12:00", topic: "New Session",
-        mentor_name: detail?.mentors?.[0] || "",
+        // Only when there is nothing to guess: a wrong mentor here ends up on their SOW.
+        mentor_name: detail?.mentors?.length === 1 ? detail.mentors[0] : "",
       });
       onChanged();
       // Appending it to the local list would drop it at the bottom regardless
       // of its date — reload so it lands in the server's date-sorted order.
       load();
     } catch (e) {
-      toast.error(e.response?.data?.detail || "Could not add session (mentor conflict).");
+      toast.error(errorText(e, "Could not add session (mentor conflict)."));
     }
   };
 
@@ -438,8 +465,15 @@ function EditDrawer({ programId, open, onOpenChange, onChanged, mentors }) {
             <ProgramForm initial={{
               name: detail.name, client: detail.client, project_code: detail.project_code,
               team_member: detail.team_member, mentors: detail.mentors || [],
-              status: detail.status || "active",
-            }} onSubmit={saveProgram} submitting={false} showUpload={false} mentors={mentors} />
+              status: detail.status || "active", attendance_threshold: detail.attendance_threshold ?? 50,
+            }} onSubmit={saveProgram} submitting={false} showUpload={false} mentors={mentors} ownerField={isAdmin ? () => null : undefined} />
+
+            {isAdmin && (
+              <div className="mt-6 border-t border-slate-100 pt-4">
+                <h3 className="label-caps mb-2">Owner</h3>
+                <OwnerEditor program={detail} onSaved={() => { onChanged(); load(); }} />
+              </div>
+            )}
 
             <div className="mt-6 border-t border-slate-100 pt-4">
               <h3 className="label-caps mb-2">Re-upload Schedule</h3>
@@ -473,7 +507,7 @@ function EditDrawer({ programId, open, onOpenChange, onChanged, mentors }) {
                     </AlertDialogHeader>
                     <AlertDialogFooter>
                       <AlertDialogCancel>Cancel</AlertDialogCancel>
-                      <AlertDialogAction className="bg-slate-900 hover:bg-slate-800" onClick={doReupload} data-testid="confirm-reupload-btn">
+                      <AlertDialogAction onClick={doReupload} data-testid="confirm-reupload-btn">
                         Replace
                       </AlertDialogAction>
                     </AlertDialogFooter>
@@ -550,15 +584,42 @@ function ProgramsListTab() {
   const [addOpen, setAddOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [scheduleFile, setScheduleFile] = useState(null);
+  const me = useAuth()?.user;
+  const isAdmin = me?.role === "admin";
+  const accounts = useAccounts(isAdmin && addOpen);
+  const newProgram = { ...EMPTY, team_member: me?.name || "", ...(isAdmin ? { owner_id: me.id, backup_id: null } : {}) };
+  const ownerField = (form, setForm) => (
+    <OwnerFields accounts={accounts} ownerId={form.owner_id} backupId={form.backup_id}
+      onChange={(patch) => setForm((f) => {
+        const owner = accounts.find((u) => u.id === patch.owner_id);
+        return { ...f, ...patch, ...(owner ? { team_member: owner.name || owner.username } : {}) };
+      })} />
+  );
+  const [searchParams] = useSearchParams();
+  const linkedId = useRef(searchParams.get("program"));
   const [editId, setEditId] = useState(null);
   const [resolver, setResolver] = useState(null);
   const [statusFilter, setStatusFilter] = useState("active");
+  const [search, setSearch] = useState("");
+  const [client, setClient] = useState("");
+  const [failed, setFailed] = useState(false);
 
   const load = useCallback(() => {
-    setLoading(true);
-    api.get("/programs").then((r) => setPrograms(r.data)).finally(() => setLoading(false));
+    setFailed(false);
+    api.get("/programs").then((r) => setPrograms(r.data))
+      .catch((err) => { console.error("Failed to load programs", err); setFailed(true); })
+      .finally(() => setLoading(false));
   }, []);
   useEffect(() => { load(); }, [load]);
+  // /programs?program=<id> opens that program straight away (Attendance links here when a
+  // program has no schedule). Once only, and only if this user can open it.
+  useEffect(() => {
+    if (loading || !linkedId.current) return;
+    const id = linkedId.current;
+    linkedId.current = null;
+    if (programs.some((p) => p.id === id)) setEditId(id);
+    else toast.error("You can't open that program. Ask its owner or an admin to upload the schedule.");
+  }, [loading, programs]);
   useEffect(() => {
     api.get("/meta").then((r) => {
       setMentors(r.data.mentors || []);
@@ -570,12 +631,14 @@ function ProgramsListTab() {
   // state) so a program's color matches what the Calendar page shows too.
   const colorMap = useMemo(() => buildProgramColorMap(allPrograms), [allPrograms]);
 
-  const visiblePrograms = programs.filter((p) => {
-    const status = p.status || "active";
-    if (statusFilter === "all") return true;
-    return status === statusFilter;
-  });
-  const completedCount = programs.filter((p) => (p.status || "active") === "completed").length;
+  const clients = useMemo(() => [...new Set(programs.map((p) => (p.client || "").trim()).filter(Boolean))].sort((a, b) => a.localeCompare(b)), [programs]);
+  const wanted = search.trim().toLowerCase();
+  // Everything but the status, so the tabs can show how many each holds.
+  const matching = programs.filter((p) => (!client || (p.client || "").trim() === client)
+    && (!wanted || [p.name, p.client, p.project_code, p.owner_name, ...(p.mentors || [])].some((v) => (v || "").toLowerCase().includes(wanted))));
+  const withStatus = (status) => matching.filter((p) => status === "all" || (p.status || "active") === status);
+  const visiblePrograms = withStatus(statusFilter);
+  const clearFilters = () => { setSearch(""); setClient(""); };
 
   const setProgramStatus = async (id, status) => {
     try {
@@ -610,52 +673,70 @@ function ProgramsListTab() {
       setScheduleFile(null);
       load();
     } catch (e) {
-      toast.error(e.response?.data?.detail || "Failed to create program.");
+      toast.error(errorText(e, "Failed to create program."));
     } finally {
       setSubmitting(false);
     }
   };
 
   const removeProgram = async (id) => {
-    await api.delete(`/programs/${id}`);
-    toast.success("Program deleted.");
+    try {
+      await api.delete(`/programs/${id}`);
+      toast.success("Program deleted.");
+    } catch (e) {
+      toast.error(errorText(e, "Couldn't delete the program."));
+    }
     load();
   };
 
   return (
     <div>
-      <div className="mb-6 flex items-center justify-end">
+      <div className="mb-6 flex flex-wrap items-center gap-3">
+        <div className="flex gap-1 rounded-md border border-slate-200 bg-white p-1" data-testid="status-filter-tabs">
+          {STATUS_TABS.map((t) => (
+            <button
+              key={t.value} type="button"
+              onClick={() => setStatusFilter(t.value)} aria-pressed={statusFilter === t.value}
+              data-testid={`status-tab-${t.value}`}
+              className={`rounded px-3 py-1.5 text-xs font-semibold transition-colors ${
+                statusFilter === t.value ? "bg-primary text-white" : "text-slate-500 hover:text-slate-900"
+              }`}
+            >
+              {t.label} {!loading && <span className="font-mono-data font-normal">{withStatus(t.value).length}</span>}
+            </button>
+          ))}
+        </div>
+        <div className="relative min-w-[14rem] flex-1 sm:max-w-sm">
+          <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
+          <Input className="bg-white pl-9" type="search" placeholder="Search by name, client, code, owner or mentor" aria-label="Search programs"
+            value={search} onChange={(e) => setSearch(e.target.value)} data-testid="program-search" />
+        </div>
+        {clients.length > 1 && (
+          <Select value={client || "all"} onValueChange={(v) => setClient(v === "all" ? "" : v)}>
+            <SelectTrigger className="w-44 bg-white" aria-label="Client" data-testid="program-client"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">All clients</SelectItem>
+              {clients.map((c) => <SelectItem key={c} value={c}>{c}</SelectItem>)}
+            </SelectContent>
+          </Select>
+        )}
         <Sheet open={addOpen} onOpenChange={setAddOpen}>
           <SheetTrigger asChild>
-            <Button className="bg-slate-900 hover:bg-slate-800" data-testid="add-program-btn">
+            <Button className="ml-auto" data-testid="add-program-btn">
               <Plus className="mr-2 h-4 w-4" /> Add Program
             </Button>
           </SheetTrigger>
           <SheetContent className="w-full overflow-y-auto sm:max-w-md" data-testid="add-program-drawer">
             <SheetHeader><SheetTitle className="font-display">New Program</SheetTitle></SheetHeader>
-            <ProgramForm initial={EMPTY} onSubmit={createProgram} submitting={submitting}
+            <ProgramForm initial={newProgram} ownerField={isAdmin ? ownerField : undefined} onSubmit={createProgram} submitting={submitting}
               scheduleFile={scheduleFile} setScheduleFile={setScheduleFile} showUpload mentors={mentors} />
           </SheetContent>
         </Sheet>
       </div>
 
-      <div className="mb-6 flex gap-1 rounded-md border border-slate-200 bg-white p-1 w-fit" data-testid="status-filter-tabs">
-        {STATUS_TABS.map((t) => (
-          <button
-            key={t.value}
-            onClick={() => setStatusFilter(t.value)}
-            data-testid={`status-tab-${t.value}`}
-            className={`rounded px-3 py-1.5 text-xs font-semibold transition-colors ${
-              statusFilter === t.value ? "bg-slate-900 text-white" : "text-slate-500 hover:text-slate-900"
-            }`}
-          >
-            {t.label}{t.value === "completed" && completedCount > 0 ? ` (${completedCount})` : ""}
-          </button>
-        ))}
-      </div>
-
       <ProgramsBody
-        loading={loading} programs={programs} visiblePrograms={visiblePrograms} statusFilter={statusFilter}
+        loading={loading} failed={failed} onRetry={load} programs={programs} visiblePrograms={visiblePrograms} statusFilter={statusFilter}
+        clearFilters={wanted || client ? clearFilters : null}
         setAddOpen={setAddOpen} colorMap={colorMap} setProgramStatus={setProgramStatus}
         setEditId={setEditId} removeProgram={removeProgram}
       />
@@ -674,19 +755,38 @@ function ProgramsListTab() {
   );
 }
 
+// How far the program has got: held with attendance saved, what's owed, and what comes next.
+function Progress({ progress }) {
+  if (!progress?.total) return <p className="text-xs text-slate-500">No schedule yet</p>;
+  const { completed, total, missing, next } = progress;
+  return (
+    <div className="space-y-1.5 text-xs text-slate-600" data-testid="program-progress">
+      <div className="flex justify-between gap-2">
+        <span><span className="font-mono-data font-semibold text-slate-900">{completed} of {total}</span> sessions completed</span>
+        {missing > 0 && <span>{missing} missing attendance</span>}
+      </div>
+      <ProgressBar completed={completed} total={total} />
+      <div className="flex items-center gap-1.5"><CalendarClock className="h-3.5 w-3.5 text-slate-400" /> {next ? `Next: ${fmtDate(next.date)}, ${next.start_time}` : "No more sessions planned"}</div>
+    </div>
+  );
+}
+
 function ProgramCard({ p, colorMap, setProgramStatus, setEditId, removeProgram }) {
   const c = colorMap[p.id] || PROGRAM_COLORS[0];
   const isCompleted = (p.status || "active") === "completed";
   return (
-    <Card className={`flex flex-col rounded-md border-slate-200 p-5 transition-transform hover:-translate-y-0.5 ${isCompleted ? "opacity-70" : ""}`} data-testid="program-card">
+    <Card className={`flex flex-col rounded-md border-slate-200 p-5 transition hover:-translate-y-0.5 hover:shadow-md ${isCompleted ? "opacity-70" : ""}`} data-testid="program-card">
       <div className="mb-3 h-1.5 w-10 rounded-full" style={{ background: c.border }} />
       <div className="flex items-start justify-between gap-2">
-        <h3 className="font-display text-lg font-bold leading-snug text-slate-900">{p.name}</h3>
+        <h3 className="font-display text-lg font-bold leading-snug text-slate-900">
+          <button type="button" className="text-left hover:underline" onClick={() => setEditId(p.id)} data-testid="open-program">{p.name}</button>
+        </h3>
         {isCompleted && <Badge variant="secondary" className="shrink-0 text-slate-500">Completed</Badge>}
       </div>
       <div className="mt-3 space-y-1.5 text-sm">
         <Row icon={Building2} text={p.client} />
         <Row icon={Hash} text={<span className="font-mono-data text-xs">{p.project_code}</span>} />
+        {p.owner_name && <Row icon={UserCheck} text={`${p.owner_name}${p.backup_name ? `, covered by ${p.backup_name}` : ""}`} />}
         <Row icon={Users} text={p.mentors?.length ? p.mentors.join(", ") : "No mentors"} />
         {p.variance?.tracked > 0 && (
           <div className="pt-1">
@@ -694,11 +794,8 @@ function ProgramCard({ p, colorMap, setProgramStatus, setEditId, removeProgram }
           </div>
         )}
       </div>
-      <div className="mt-4 flex items-center justify-between border-t border-slate-100 pt-3">
-        <div className="flex items-center gap-2">
-          <Badge variant="secondary" className="font-mono-data">{p.session_count} sessions</Badge>
-          <HealthBadge health={p.health} testid={`program-health-${p.id}`} />
-        </div>
+      <div className="mt-auto pt-4"><Progress progress={p.progress} /></div>
+      <div className="mt-4 flex items-center justify-end border-t border-slate-100 pt-3">
         <div className="flex gap-1">
           <Button
             size="sm" variant="ghost" className="h-8 w-8 p-0 text-slate-500 hover:text-slate-900"
@@ -708,12 +805,12 @@ function ProgramCard({ p, colorMap, setProgramStatus, setEditId, removeProgram }
           >
             {isCompleted ? <RotateCcw className="h-4 w-4" /> : <Archive className="h-4 w-4" />}
           </Button>
-          <Button size="sm" variant="ghost" className="h-8 w-8 p-0" onClick={() => setEditId(p.id)} data-testid="edit-program-btn">
+          <Button size="sm" variant="ghost" className="h-8 w-8 p-0" onClick={() => setEditId(p.id)} aria-label={`Edit ${p.name}`} title="Edit program" data-testid="edit-program-btn">
             <Pencil className="h-4 w-4" />
           </Button>
           <AlertDialog>
             <AlertDialogTrigger asChild>
-              <Button size="sm" variant="ghost" className="h-8 w-8 p-0 text-red-500 hover:text-red-600" data-testid="delete-program-btn">
+              <Button size="sm" variant="ghost" className="h-8 w-8 p-0 text-red-500 hover:text-red-600" aria-label={`Delete ${p.name}`} title="Delete program" data-testid="delete-program-btn">
                 <Trash2 className="h-4 w-4" />
               </Button>
             </AlertDialogTrigger>
@@ -739,32 +836,23 @@ function ProgramCard({ p, colorMap, setProgramStatus, setEditId, removeProgram }
 }
 
 function ProgramsBody({
-  loading, programs, visiblePrograms, statusFilter, setAddOpen,
+  loading, failed, onRetry, programs, visiblePrograms, statusFilter, clearFilters, setAddOpen,
   colorMap, setProgramStatus, setEditId, removeProgram,
 }) {
-  if (loading) {
-    return <div className="flex h-48 items-center justify-center"><Loader2 className="h-6 w-6 animate-spin text-slate-400" /></div>;
+  if (loading) return <CardsSkeleton count={6} />;
+  if (failed && programs.length === 0) {
+    return <EmptyState icon={AlertTriangle} title="Couldn't load the programs" testid="programs-error" action={<Button variant="outline" onClick={onRetry}>Try again</Button>} />;
   }
   if (programs.length === 0) {
     return (
-      <Card className="flex flex-col items-center justify-center rounded-md border-dashed py-20 text-center">
-        <FolderKanban className="mb-3 h-10 w-10 text-slate-300" />
-        <p className="font-medium text-slate-600">No programs yet</p>
-        <p className="mb-4 text-sm text-slate-400">Add your first program to get started.</p>
-        <Button className="bg-slate-900 hover:bg-slate-800" onClick={() => setAddOpen(true)} data-testid="empty-add-program-btn">
-          <Plus className="mr-2 h-4 w-4" /> Add your first program
-        </Button>
-      </Card>
+      <EmptyState icon={FolderKanban} title="No programs yet" hint="Add your first program to get started."
+        action={<Button onClick={() => setAddOpen(true)} data-testid="empty-add-program-btn"><Plus className="mr-2 h-4 w-4" /> Add your first program</Button>} />
     );
   }
   if (visiblePrograms.length === 0) {
-    return (
-      <Card className="flex flex-col items-center justify-center rounded-md border-dashed py-20 text-center">
-        <FolderKanban className="mb-3 h-10 w-10 text-slate-300" />
-        <p className="font-medium text-slate-600">No {statusFilter} programs</p>
-        <p className="text-sm text-slate-400">Try a different filter above.</p>
-      </Card>
-    );
+    return clearFilters
+      ? <EmptyState icon={Search} title="No programs match" hint="Look under another tab, or clear the search and client." action={<Button variant="outline" onClick={clearFilters} data-testid="clear-program-filters">Clear</Button>} />
+      : <EmptyState icon={FolderKanban} title={`No ${statusFilter} programs`} hint="Try a different tab above." />;
   }
   return (
     <div className="grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-3">
@@ -803,7 +891,7 @@ function UnavailabilityDialog({ mentorName, periods, onClose, onChanged }) {
       setForm(EMPTY_PERIOD);
       onChanged();
     } catch (e) {
-      toast.error(e.response?.data?.detail || "Failed to save unavailability.");
+      toast.error(errorText(e, "Failed to save unavailability."));
     } finally {
       setSaving(false);
     }
@@ -860,7 +948,7 @@ function UnavailabilityDialog({ mentorName, periods, onClose, onChanged }) {
           </div>
         </div>
         <DialogFooter>
-          <Button className="bg-slate-900 hover:bg-slate-800" onClick={add} disabled={saving} data-testid="unavailability-save-btn">
+          <Button onClick={add} disabled={saving} data-testid="unavailability-save-btn">
             {saving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Plus className="mr-2 h-4 w-4" />}
             Mark Unavailable
           </Button>
@@ -965,7 +1053,7 @@ function MentorsTableBody({ loading, filtered, mentors, openAdd, openEdit, toggl
           {mentors.length === 0 ? "Add a mentor as soon as they start working with you." : "Try a different search."}
         </p>
         {mentors.length === 0 && (
-          <Button className="bg-slate-900 hover:bg-slate-800" onClick={() => openAdd()} data-testid="empty-add-mentor-btn">
+          <Button onClick={() => openAdd()} data-testid="empty-add-mentor-btn">
             <UserPlus className="mr-2 h-4 w-4" /> Add your first mentor
           </Button>
         )}
@@ -1056,7 +1144,7 @@ function MentorsTab() {
       setDialogOpen(false);
       load();
     } catch (e) {
-      toast.error(e.response?.data?.detail || "Failed to save mentor.");
+      toast.error(errorText(e, "Failed to save mentor."));
     } finally {
       setSaving(false);
     }
@@ -1095,7 +1183,7 @@ function MentorsTab() {
           className="max-w-xs"
           data-testid="mentor-search"
         />
-        <Button className="bg-slate-900 hover:bg-slate-800" onClick={() => openAdd()} data-testid="add-mentor-btn">
+        <Button onClick={() => openAdd()} data-testid="add-mentor-btn">
           <UserPlus className="mr-2 h-4 w-4" /> Add Mentor
         </Button>
       </div>
@@ -1136,7 +1224,7 @@ function MentorsTab() {
             </Field>
           </div>
           <DialogFooter>
-            <Button className="bg-slate-900 hover:bg-slate-800" onClick={save} disabled={saving} data-testid="mentor-save-btn">
+            <Button onClick={save} disabled={saving} data-testid="mentor-save-btn">
               {saving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null} Save
             </Button>
           </DialogFooter>

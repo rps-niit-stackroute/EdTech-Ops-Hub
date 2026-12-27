@@ -2,7 +2,7 @@
 /api/schedule-changes/recent, /api/meta, /api/mentors, and the schedule
 upload/bulk-commit flow."""
 import io
-from datetime import date
+from datetime import date, timedelta
 
 import openpyxl
 
@@ -10,29 +10,63 @@ XLSX_CT = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 
 class TestDashboard:
-    def test_dashboard_shape(self, admin_client):
-        r = admin_client.get("/api/dashboard")
-        assert r.status_code == 200
-        d = r.json()
-        for k in ("total_programs", "sessions_this_week", "active_mentors",
-                 "clashes_detected", "total_sessions", "programs",
-                 "health_distribution", "avg_health_score", "sessions_trend",
-                 "mentor_workload", "hours_this_month",
-                 "avg_attendance_pct", "avg_attentiveness_pct"):
-            assert k in d
+    def test_shape(self, admin_client):
+        d = admin_client.get("/api/dashboard").json()
+        assert set(d) == {"today", "first_date", "reminders_start", "programs", "sessions", "clashes"}
+        assert "health" not in str(d)
 
-    def test_hours_this_month_uses_actual_start_end_time_not_a_stray_duration(self, admin_client, new_program):
-        before = admin_client.get("/api/dashboard").json()["hours_this_month"]
-        today_iso = date.today().isoformat()
-        # Same stray-duration scenario as the SOW fix: clock time says 1 hour,
-        # a mismatched stored duration says 6 — the dashboard KPI must add 1, not 6.
+    def test_a_program_and_its_sessions(self, admin_client, make_program):
+        def day(n):
+            return (date.today() + timedelta(days=n)).isoformat()
+        p = make_program(admin_client, [(day(-3), "Module 1"), (day(4), "Module 2"), (day(6), "Reserve Slot"),
+                                        (day(-800), "Long ago")], client="Acme ")
+        d = admin_client.get("/api/dashboard").json()
+        row = next(x for x in d["programs"] if x["id"] == p["id"])
+        # The reserve slot waits for an administrator, exactly as on All Programs.
+        assert (row["total"], row["completed"], row["missing"]) == (3, 0, 2)
+        assert row["client"] == "Acme" and row["attendance_pct"] is None
+        assert row["next"] == {"date": day(4), "start_time": "10:00"}
+        mine = [s for s in d["sessions"] if s["program_id"] == p["id"]]
+        assert [(s["module"], s["state"], s["bucket"], s["hours"]) for s in mine] == [
+            ("Module 1", "missing", "pending", 1.0), ("Module 2", "upcoming", "pending", 1.0),
+            ("Reserve Slot", "upcoming", "checking", 1.0)]
+
+    def test_month_figures_match_all_programs(self, admin_client, make_program):
+        make_program(admin_client, [("2031-05-05", "Module 1"), ("2031-05-06", "Kick-off"), ("2031-05-07", "Module 2")])
+        totals = admin_client.get("/api/overview", params={"month": 5, "year": 2031}).json()["totals"]
+        may = [s for s in admin_client.get("/api/dashboard").json()["sessions"] if s["date"].startswith("2031-05")]
+        for bucket in ("completed", "pending", "checking"):
+            assert sum(s["bucket"] == bucket for s in may) == totals[bucket]
+
+    def test_hours_come_from_the_clock_not_a_stray_duration(self, admin_client, new_program):
         admin_client.post("/api/sessions", json={
-            "program_id": new_program["id"], "date": today_iso,
+            "program_id": new_program["id"], "date": date.today().isoformat(),
             "start_time": "09:00", "end_time": "10:00", "duration": 6,
             "mentor_name": "Dashboard_Duration_Mentor", "topic": "Hours KPI check",
         })
-        after = admin_client.get("/api/dashboard").json()["hours_this_month"]
-        assert round(after - before, 1) == 1.0
+        row = next(s for s in admin_client.get("/api/dashboard").json()["sessions"] if s["module"] == "Hours KPI check")
+        assert row["hours"] == 1.0
+
+    @staticmethod
+    def _clash(admin_client, make_program, sync_sessions_col, day, mentor, module):
+        """Two programs with the same mentor at the same time (the API itself refuses to save one)."""
+        p, q = make_program(admin_client, [(day, module, mentor)]), make_program(admin_client)
+        s = sync_sessions_col.find_one({"program_id": p["id"]}, {"_id": 0})
+        sync_sessions_col.insert_one({**s, "id": f"clash-{q['id']}", "program_id": q["id"]})
+        return p, q
+
+    def test_clashes_name_both_programs(self, admin_client, make_program, sync_sessions_col):
+        p, q = self._clash(admin_client, make_program, sync_sessions_col, "2031-06-02", "Dash Clash Mentor", "Module 1")
+        clash = next(c for c in admin_client.get("/api/dashboard").json()["clashes"] if c["mentor"] == "Dash Clash Mentor")
+        assert set(clash["program_ids"]) == {p["id"], q["id"]} and clash["date"] == "2031-06-02"
+
+    def test_a_viewer_gets_figures_without_what_sessions_were_about(self, admin_client, make_program, sync_sessions_col, viewer):
+        p, _ = self._clash(admin_client, make_program, sync_sessions_col, "2031-07-01", "Dash Viewer Mentor", "Confidential Module")
+        d = viewer.get("/api/dashboard").json()
+        row = next(s for s in d["sessions"] if s["program_id"] == p["id"])
+        assert row["module"] == "" and row["bucket"] == "pending"
+        assert "Confidential" not in str(d)
+        assert d["clashes"] and all(set(c) == {"date", "program_ids"} for c in d["clashes"])
 
 
 class TestCalendarClashes:
@@ -115,6 +149,11 @@ class TestMeta:
         assert any(p["id"] == new_program["id"] for p in d["programs"])
         assert "IT_Mentor_A" in d["mentors"]
         assert "IT_Owner" in d["team_members"]
+
+    def test_programs_of_the_same_name_come_with_their_client(self, admin_client, make_program):
+        made = {c.strip(): make_program(admin_client, name="Same Name Prog", client=c)["id"] for c in ("Globex ", "Acme")}
+        listed = [p for p in admin_client.get("/api/meta").json()["programs"] if p["id"] in made.values()]
+        assert [(p["client"], p["id"]) for p in listed] == [("Acme", made["Acme"]), ("Globex", made["Globex"])]
 
 
 class TestMentorsDirectory:

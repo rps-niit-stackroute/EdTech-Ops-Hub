@@ -32,6 +32,8 @@ const PREVIEW = {
   ],
 };
 
+const session = (date, module) => ({ ref: `${date}|${module.toLowerCase()}`, date, module, extra: false, state: "missing", reserve: false, saved: null });
+
 const RESULT = {
   sessions_processed: 1,
   skipped: [{ date: "2026-11-23", title: "Kickoff" }],
@@ -54,7 +56,11 @@ function mockApi({ preview = PREVIEW, process = RESULT } = {}) {
   });
 }
 
-async function addFiles(user) {
+async function addFiles(user, { program = true } = {}) {
+  if (program) {
+    await user.click(screen.getByTestId("nuveda-program-select"));
+    await user.click(await screen.findByRole("option", { name: "Prog" }));
+  }
   await user.upload(screen.getByTestId("nuveda-tracker-input"), xlsxFile("Tracker_23-11-26.xlsx"));
   await user.upload(screen.getByTestId("nuveda-report-input"), xlsxFile("nuveda.xlsx"));
   await waitFor(() => expect(screen.getAllByTestId("nuveda-session-row")).toHaveLength(2));
@@ -62,7 +68,9 @@ async function addFiles(user) {
 
 beforeEach(() => {
   jest.clearAllMocks();
-  api.get.mockResolvedValue({ data: { programs: [] } });
+  api.get.mockImplementation((url) => Promise.resolve({ data: url === "/meta"
+    ? { programs: [{ id: "p1", name: "Prog", has_schedule: true }] }
+    : { sessions: [session("2026-11-23", "Kickoff"), session("2026-11-25", "Data Contracts")] } }));
   URL.createObjectURL = jest.fn(() => "blob:mock");
   URL.revokeObjectURL = jest.fn();
 });
@@ -90,8 +98,8 @@ describe("Nuveda attendance", () => {
     expect(within(first).getByTestId("nuveda-session-check")).toHaveAttribute("data-state", "unchecked");
     expect(within(first).getByTestId("nuveda-session-existing")).toBeInTheDocument();
     expect(within(second).getByTestId("nuveda-session-check")).toHaveAttribute("data-state", "checked");
-    expect(within(second).getByTestId("nuveda-session-name")).toHaveValue("Data Contracts");
-    expect(within(first).getByTestId("nuveda-session-name")).toBeDisabled();
+    await waitFor(() => expect(within(second).getByTestId("nuveda-session-select")).toHaveTextContent("Data Contracts"));
+    expect(within(first).queryByTestId("nuveda-session-select")).not.toBeInTheDocument();
 
     const fd = api.post.mock.calls.find(([u]) => u === "/attendance/nuveda/preview")[1];
     expect(fd.get("report").name).toBe("nuveda.xlsx");
@@ -104,17 +112,16 @@ describe("Nuveda attendance", () => {
     render(<NuvedaAttendance />);
     await addFiles(user);
 
-    const second = screen.getAllByTestId("nuveda-session-row")[1];
-    const name = within(second).getByTestId("nuveda-session-name");
-    await user.clear(name);
-    await user.type(name, "Day 2");
     await user.click(screen.getByTestId("nuveda-process-btn"));
 
     await waitFor(() => expect(screen.getByTestId("nuveda-success")).toBeInTheDocument());
     const fd = api.post.mock.calls.find(([u]) => u === "/attendance/nuveda")[1];
     expect(fd.getAll("session_keys")).toEqual(["2026-11-25T10:30"]);
-    expect(fd.getAll("session_names")).toEqual(["Day 2"]);
+    expect(fd.getAll("session_names")).toEqual(["Data Contracts"]);
+    expect(fd.getAll("session_dates")).toEqual(["2026-11-25"]);
+    expect(fd.getAll("schedule_refs")).toEqual(["2026-11-25|data contracts"]);
     expect(fd.get("threshold")).toBe("50");
+    expect(fd.get("program_id")).toBe("p1");
 
     expect(screen.getByTestId("nuveda-day-yes-short")).toHaveTextContent("Ben Paul");
     expect(screen.getByTestId("nuveda-day-no-login")).toHaveTextContent("Cara Dsouza");
@@ -148,21 +155,24 @@ describe("Nuveda attendance", () => {
     expect(screen.getByTestId("nuveda-process-btn")).toBeDisabled();
   });
 
-  test("an empty name keeps the button disabled", async () => {
-    mockApi();
+  test("a session that isn't on the schedule has to be matched first", async () => {
+    mockApi({ preview: { ...PREVIEW, sessions: [PREVIEW.sessions[0], { ...PREVIEW.sessions[1], key: "2026-11-26T10:30", date: "2026-11-26" }] } });
     const user = userEvent.setup();
     render(<NuvedaAttendance />);
     await addFiles(user);
-    await user.clear(within(screen.getAllByTestId("nuveda-session-row")[1]).getByTestId("nuveda-session-name"));
+    expect(await screen.findByTestId("nuveda-no-guess")).toHaveTextContent("Nothing is on the schedule for 26 Nov 2026");
     expect(screen.getByTestId("nuveda-process-btn")).toBeDisabled();
+    await user.click(screen.getByTestId("nuveda-session-select"));
+    await user.click(await screen.findByRole("option", { name: "Not on the schedule" }));
+    expect(screen.getByTestId("nuveda-session-name")).toHaveValue("Deep Dive");
+    expect(screen.getByTestId("nuveda-process-btn")).toBeEnabled();
   });
 
-  test("feedback without a program keeps the button disabled", async () => {
+  test("no program selected keeps the button disabled", async () => {
     mockApi();
     const user = userEvent.setup();
     render(<NuvedaAttendance />);
-    await addFiles(user);
-    await user.upload(screen.getByTestId("nuveda-feedback-input"), xlsxFile("feedback.xlsx"));
+    await addFiles(user, { program: false });
     expect(screen.getByTestId("nuveda-process-btn")).toBeDisabled();
   });
 
@@ -175,7 +185,7 @@ describe("Nuveda attendance", () => {
     expect(screen.queryByTestId("nuveda-session-list")).not.toBeInTheDocument();
   });
 
-  test("a processing failure shows the error card, and reset clears it", async () => {
+  test("a processing failure shows the error card and keeps the choices", async () => {
     mockApi();
     api.post.mockImplementation((url) => {
       if (url === "/attendance/nuveda/preview") return Promise.resolve({ data: PREVIEW });
@@ -189,6 +199,6 @@ describe("Nuveda attendance", () => {
     expect(await screen.findByTestId("nuveda-error")).toHaveTextContent("Every session is already in the tracker.");
     await user.click(screen.getByRole("button", { name: /try again/i }));
     expect(screen.queryByTestId("nuveda-error")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("nuveda-session-list")).not.toBeInTheDocument();
+    expect(screen.getByTestId("nuveda-process-btn")).toBeEnabled();
   });
 });

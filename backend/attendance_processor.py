@@ -5,6 +5,7 @@ import csv
 import re
 import difflib
 from copy import copy
+from datetime import date as _date
 
 import openpyxl
 from openpyxl.styles import Font, PatternFill
@@ -15,6 +16,7 @@ from excel_utils import (
     rename_with_new_date, copy_column_width, sanitize_excel_value,
 )
 from feedback_processor import parse_feedback_export, append_feedback_sheet
+from delivery_status import module_key
 
 
 # ----------------------------- Teams export parsing -----------------------------
@@ -500,6 +502,48 @@ def _header_is_merged(ws, col1, col2, row=1):
     return False
 
 
+# ----------------------------- Sessions already on a sheet -----------------------------
+_DAY_LABEL_RE = re.compile(r"^(.*)\((\d{1,2})-(\d{1,2})-(\d{2}|\d{4})\)\s*$", re.S)
+
+
+def _parse_day_label(label):
+    """'Module 1 (13-01-27)' -> ('2027-01-13', 'module 1'), or None if it isn't a day header."""
+    m = _DAY_LABEL_RE.match(str(label or "").lstrip("'"))
+    if not m:
+        return None
+    y = int(m.group(4))
+    try:
+        d = _date(y if y > 99 else 2000 + y, int(m.group(3)), int(m.group(2)))
+    except ValueError:
+        return None
+    return d.isoformat(), module_key(m.group(1))
+
+
+def _find_session_column(ws, header_label):
+    """The column whose row-1 header is this same module on this same date (the last one,
+    if a tracker already has it twice), or None."""
+    wanted = _parse_day_label(header_label)
+    if wanted is None:
+        return None
+    for c in range(ws.max_column, 0, -1):
+        v = ws.cell(row=1, column=c).value
+        if v and _parse_day_label(v) == wanted:
+            return c
+    return None
+
+
+def _other_columns_that_day(ws, header_label):
+    """Headers for the same date other than the one just written: the same session under
+    another spelling, or a genuine second session. Only a person can tell, so they are
+    reported rather than touched."""
+    wanted = _parse_day_label(header_label)
+    if ws is None or wanted is None:
+        return []
+    mine = _find_session_column(ws, header_label)
+    return [str(ws.cell(row=1, column=c).value).strip() for c in range(1, ws.max_column + 1)
+            if c != mine and (_parse_day_label(ws.cell(row=1, column=c).value) or ("",))[0] == wanted[0]]
+
+
 # ----------------------------- Append logic: Consolidated Report -----------------------------
 def _find_consolidated_template_cols(ws, sub_row, max_col):
     tmpl_att = tmpl_atten = None
@@ -562,24 +606,32 @@ def _write_consolidated_row(ws, r, name, results, new_att, new_atten, tmpl_att, 
 
 
 def _append_consolidated(ws, header_label, results):
+    """Writes one session's Attendance + Attentiveness columns. A session that is already
+    on the sheet (same module, same date) is rewritten where it stands; otherwise it goes
+    on the end. Returns True if it replaced a session."""
     name_col = _find_name_column(ws)
     max_col = ws.max_column
     sub_row = _find_subheader_row(ws, max_col)
     rows = _enrolled_rows(ws, name_col, sub_row + 1)
 
-    tmpl_att, tmpl_atten = _find_consolidated_template_cols(ws, sub_row, max_col)
-
-    # existing sessions are separated by a single blank gap column; match that layout
-    gap_col = max_col + 1
-    new_att = max_col + 2
-    new_atten = max_col + 3
-    if tmpl_att:
-        copy_column_width(ws, tmpl_att - 1 if tmpl_att > 1 else tmpl_att, gap_col)
-        copy_column_width(ws, tmpl_att, new_att)
-    if tmpl_atten:
-        copy_column_width(ws, tmpl_atten, new_atten)
-
-    _write_consolidated_header(ws, sub_row, new_att, new_atten, tmpl_att, tmpl_atten, header_label)
+    existing = _find_session_column(ws, header_label)
+    if existing and str(ws.cell(row=sub_row, column=existing + 1).value or "").strip().lower() == "attentiveness":
+        # The columns are their own template, so their look and width stay as they are.
+        tmpl_att, tmpl_atten = new_att, new_atten = existing, existing + 1
+        ws.cell(row=1, column=new_att, value=header_label)
+    else:
+        existing = None
+        tmpl_att, tmpl_atten = _find_consolidated_template_cols(ws, sub_row, max_col)
+        # existing sessions are separated by a single blank gap column; match that layout
+        gap_col = max_col + 1
+        new_att = max_col + 2
+        new_atten = max_col + 3
+        if tmpl_att:
+            copy_column_width(ws, tmpl_att - 1 if tmpl_att > 1 else tmpl_att, gap_col)
+            copy_column_width(ws, tmpl_att, new_att)
+        if tmpl_atten:
+            copy_column_width(ws, tmpl_atten, new_atten)
+        _write_consolidated_header(ws, sub_row, new_att, new_atten, tmpl_att, tmpl_atten, header_label)
 
     alert_fill, alert_font_color = _find_alert_fill(ws, tmpl_att, rows)
     if alert_fill is None:
@@ -589,6 +641,7 @@ def _append_consolidated(ws, header_label, results):
     for r, name in rows:
         _write_consolidated_row(ws, r, name, results, new_att, new_atten, tmpl_att, tmpl_atten,
                                 alert_fill, alert_font_color)
+    return existing is not None
 
 
 # ----------------------------- Append logic: Overall Attendance % -----------------------------
@@ -617,13 +670,14 @@ def _append_overall(ws, header_label, results):
     max_col = ws.max_column
     sub_row = _find_subheader_row(ws, max_col)
     rows = _enrolled_rows(ws, name_col, sub_row + 1)
-    new_col = max_col + 1
 
-    tmpl_col = _find_overall_template_col(ws, sub_row, max_col)
+    existing = _find_session_column(ws, header_label)
+    new_col = existing or max_col + 1
+    tmpl_col = existing or _find_overall_template_col(ws, sub_row, max_col)
 
     h = ws.cell(row=1, column=new_col, value=header_label)
     sub = ws.cell(row=sub_row, column=new_col, value="Attendance")
-    if tmpl_col:
+    if tmpl_col and not existing:
         copy_cell_style(ws.cell(row=1, column=tmpl_col), h)
         copy_cell_style(ws.cell(row=sub_row, column=tmpl_col), sub)
         copy_column_width(ws, tmpl_col, new_col)
@@ -658,6 +712,16 @@ def _write_login_participant_row(ws, r, p, cols, tmpl_start):
 
 
 def _append_login(ws, header_label, participants):
+    existing = _find_session_column(ws, header_label)
+    if existing and str(ws.cell(row=3, column=existing).value or "").strip().lower() == "name":
+        cols = [existing + i for i in range(4)]
+        ws.cell(row=1, column=existing, value=header_label)
+        for r in range(4, ws.max_row + 1):  # last time's list may have been longer
+            for c in cols:
+                ws.cell(row=r, column=c).value = None
+        for di, p in enumerate(participants):
+            _write_login_participant_row(ws, 4 + di, p, cols, existing)
+        return
     last_start = _find_login_template_start(ws)
     if last_start:
         new_start = last_start + 5
@@ -770,8 +834,9 @@ def _apply_session(wb, parsed, session_name, session_date_iso, threshold_pct, sc
     date_label = dt.strftime("%d-%m-%y")
     header_label = sanitize_excel_value(f"{session_name} ({date_label})")
 
+    replaced = False
     if ws_consol is not None:
-        _append_consolidated(ws_consol, header_label, results)
+        replaced = _append_consolidated(ws_consol, header_label, results)
     if ws_overall is not None:
         _append_overall(ws_overall, header_label, results)
     if ws_login is not None:
@@ -785,6 +850,13 @@ def _apply_session(wb, parsed, session_name, session_date_iso, threshold_pct, sc
     avg_attentiveness_pct = round((sum(matched_atts) / len(matched_atts)) * 100) if matched_atts else 0
 
     return {
+        # Whether this session's columns were already in the tracker and got rewritten, and
+        # any other columns the tracker has for the same date (see _other_columns_that_day).
+        "replaced_in_tracker": replaced,
+        "same_day_columns": _other_columns_that_day(ws_consol, header_label),
+        # Each enrolled learner's Yes/No, for the program's records. Not for the response
+        # header, which has to stay small.
+        "learners": [{"name": n, "present": bool(results.get(n, {}).get("present"))} for n in enrolled],
         "unmatched": unmatched,
         "uncertain": [n for n, r in results.items() if r.get("uncertain")],
         # Enrolled people counted ABSENT whose first name matches someone in the
@@ -825,7 +897,8 @@ def process_attendance(tracker_bytes, tracker_name, teams_bytes, teams_name,
 def process_attendance_batch(tracker_bytes, tracker_name, sessions, threshold_pct,
                              feedback_bytes=None, sessions_by_date=None, scheduled_minutes_by_date=None):
     """Consolidates several days' Teams exports into one tracker in a single pass.
-    sessions: list of {bytes, filename, session_name, session_date_iso}. Processed in
+    sessions: list of {bytes, filename, session_name, session_date_iso} plus an optional
+    scheduled_minutes for that session alone (two modules can share a date). Processed in
     date order (regardless of upload order) so the tracker's appended columns read
     left-to-right chronologically. If feedback_bytes is given, a raw feedback-form
     export (one row per submission, no date/module/mentor columns) is also
@@ -847,7 +920,7 @@ def process_attendance_batch(tracker_bytes, tracker_name, sessions, threshold_pc
     for s in ordered:
         info = _process_one_session(
             wb, s["bytes"], s["filename"], s["session_name"], s["session_date_iso"], threshold_pct,
-            scheduled_minutes_by_date.get(s["session_date_iso"]))
+            s.get("scheduled_minutes") or scheduled_minutes_by_date.get(s["session_date_iso"]))
         info["session_name"] = s["session_name"]
         info["session_date"] = s["session_date_iso"]
         info["source_filename"] = s["filename"]
@@ -902,12 +975,23 @@ def process_feedback_only(tracker_bytes, tracker_name, feedback_bytes, sessions_
 _LABEL_DATE_RE = re.compile(r"\((\d{1,2})-(\d{1,2})-(\d{2}|\d{4})\)")
 
 
+def _tracker_day_labels(wb):
+    """{iso date: [module keys]} for the day headers on the Consolidated sheet."""
+    ws = next((wb[n] for n in wb.sheetnames if any(k in n.lower() for k in ("consolidated", "report"))), None)
+    out = {}
+    if ws is not None:
+        for c in range(1, ws.max_column + 1):
+            parsed = _parse_day_label(ws.cell(row=1, column=c).value)
+            if parsed:
+                out.setdefault(parsed[0], []).append(parsed[1])
+    return out
+
+
 def existing_tracker_dates(wb):
     """ISO dates of every session already appended to this tracker, read from the
     "(dd-mm-yy)" at the end of each day header on the Consolidated sheet (falling
     back to the Overall sheet). A Nuveda report repeats every earlier session, so
     these are the days to leave alone."""
-    from datetime import date as _date
     found = set()
     for keys in (["consolidated", "report"], ["overall", "attendance %"]):
         ws = next((wb[n] for n in wb.sheetnames if any(k in n.lower() for k in keys)), None)
@@ -955,8 +1039,25 @@ def preview_nuveda(tracker_bytes, report_bytes, schedule_topics_by_date=None):
     schedule_topics_by_date: optional {iso_date: topic} from the program schedule."""
     from nuveda_parser import parse_nuveda_report, session_key
     report = parse_nuveda_report(report_bytes)
-    have = existing_tracker_dates(openpyxl.load_workbook(io.BytesIO(tracker_bytes))) if tracker_bytes else set()
+    wb = openpyxl.load_workbook(io.BytesIO(tracker_bytes)) if tracker_bytes else None
+    have = existing_tracker_dates(wb) if wb else set()
+    labels = _tracker_day_labels(wb) if wb else {}
     topics = schedule_topics_by_date or {}
+    held_that_day = {}
+    for s in report["sessions"]:
+        held_that_day[s["session_date"]] = held_that_day.get(s["session_date"], 0) + 1
+
+    def in_tracker(s, name):
+        """The date is enough on an ordinary day. With two sessions on one date, having one
+        of them in the tracker doesn't mean the other is, so there the name decides."""
+        day = s["session_date"]
+        if day not in have:
+            return False
+        on_sheet = labels.get(day, [])
+        if held_that_day[day] == 1 or len(on_sheet) >= held_that_day[day]:
+            return True
+        return module_key(name) in on_sheet or module_key(s["session_title"]) in on_sheet
+
     sessions = []
     for s in report["sessions"]:
         sessions.append({
@@ -968,17 +1069,18 @@ def preview_nuveda(tracker_bytes, report_bytes, schedule_topics_by_date=None):
             "suggested_name": topics.get(s["session_date"]) or s["session_title"],
             "facilitator": s["facilitator"],
             "logged_in": len(s["participants"]),
-            "already_in_tracker": s["session_date"] in have,
+            "already_in_tracker": in_tracker(s, topics.get(s["session_date"]) or s["session_title"]),
         })
     return {"delivery_title": report["delivery_title"], "sessions": sessions}
 
 
 def process_nuveda(tracker_bytes, tracker_name, report_bytes, threshold_pct, selected_keys=None,
-                   names_by_key=None, feedback_bytes=None, sessions_by_date=None):
+                   names_by_key=None, feedback_bytes=None, sessions_by_date=None, dates_by_key=None):
     """Appends a Nuveda report's sessions to a tracker in the same format as Teams.
     selected_keys: which sessions (nuveda_parser.session_key) to add; None = every
     session whose date isn't in the tracker yet. names_by_key: the column name for
-    each, defaulting to Nuveda's session title. Attendance is measured against the
+    each, defaulting to Nuveda's session title. dates_by_key: the date to file a session
+    under when the report's own date is wrong. Attendance is measured against the
     session's actual start-end from the report itself. An optional feedback-form
     export is consolidated exactly as in the Teams batch flow.
     Returns (output_bytes, output_filename, summary_dict)."""
@@ -987,6 +1089,7 @@ def process_nuveda(tracker_bytes, tracker_name, report_bytes, threshold_pct, sel
     wb = openpyxl.load_workbook(io.BytesIO(tracker_bytes))
     have = existing_tracker_dates(wb)
     names_by_key = names_by_key or {}
+    dates_by_key = dates_by_key or {}
 
     if selected_keys is None:
         chosen = [s for s in report["sessions"] if s["session_date"] not in have]
@@ -1002,10 +1105,11 @@ def process_nuveda(tracker_bytes, tracker_name, report_bytes, threshold_pct, sel
     days = []
     for s in chosen:
         name = (names_by_key.get(session_key(s)) or "").strip() or s["session_title"]
-        info = _apply_session(wb, s, name, s["session_date"], threshold_pct)
+        day = dates_by_key.get(session_key(s)) or s["session_date"]
+        info = _apply_session(wb, s, name, day, threshold_pct)
         info.update(_nuveda_checks(s, info, threshold_pct))
         info["session_name"] = name
-        info["session_date"] = s["session_date"]
+        info["session_date"] = day
         info["source_filename"] = s["sheet"]
         days.append(info)
 

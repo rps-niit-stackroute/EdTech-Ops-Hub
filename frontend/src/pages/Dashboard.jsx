@@ -1,403 +1,152 @@
-import { useEffect, useState } from "react";
-import { useNavigate } from "react-router-dom";
-import dayjs from "dayjs";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import { api } from "@/lib/api";
-import { Card } from "@/components/ui/card";
+import {
+  byMentor, chartMonths, hasAttendance, inFilter, isCounted, monthLabel, monthOf, nearestMonth, presentPct, shiftMonth, tally, trend,
+} from "@/lib/dashboard";
+import { fmtDate } from "@/lib/dates";
+import { programLabel } from "@/lib/programs";
+import { useAuth } from "@/context/AuthContext";
+import MonthStepper from "@/components/MonthStepper";
+import EmptyState from "@/components/design/EmptyState";
+import PageHeader from "@/components/design/PageHeader";
+import PageSkeleton from "@/components/design/Skeletons";
+import StatTile from "@/components/design/StatTile";
+import DetailSheet from "@/components/dashboard/DetailSheet";
+import MonthsChart from "@/components/dashboard/MonthsChart";
+import ProgramsTable from "@/components/dashboard/ProgramsTable";
+import ScheduleChanges from "@/components/dashboard/ScheduleChanges";
+import { ComingUp, Mentors } from "@/components/dashboard/SidePanels";
 import { Button } from "@/components/ui/button";
-import HealthBadge from "@/components/HealthBadge";
-import {
-  BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer,
-  PieChart, Pie, Cell, LabelList,
-} from "recharts";
-import {
-  FolderKanban,
-  CalendarRange,
-  Users,
-  AlertTriangle,
-  ClipboardCheck,
-  CalendarDays,
-  ReceiptText,
-  ArrowRight,
-  Loader2,
-  History,
-  Gauge,
-  Clock,
-  UserCheck,
-  Ban,
-} from "lucide-react";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { AlertTriangle, CalendarDays, ClipboardX, SearchCheck, UserCheck, X } from "lucide-react";
 
-const ACCENT = "#2563eb";
-const GRID = "#e2e8f0";
-const AXIS_TICK = { fontSize: 11, fill: "#94a3b8" };
-const HEALTH_COLORS = { green: "#10b981", amber: "#f59e0b", red: "#ef4444" };
-const HEALTH_LABELS = { green: "Healthy", amber: "At Risk", red: "Critical" };
+const ALL = "all";
+const NEXT_SESSIONS = 5;
 
-function timeAgo(iso) {
-  const days = Math.floor((Date.now() - new Date(iso).getTime()) / 86400000);
-  if (days <= 0) return "today";
-  if (days === 1) return "1 day ago";
-  return `${days} days ago`;
-}
-
-function fmtDT(date, time) {
-  if (!date) return "—";
-  const d = dayjs(date).format("D MMM");
-  return time ? `${d}, ${time}` : d;
-}
-
-function describeChange(c) {
-  if (c.change_type === "cancelled") {
-    return `Session cancelled — was ${fmtDT(c.before?.date, c.before?.start_time)}–${c.before?.end_time || ""}`;
-  }
-  if (c.change_type === "removed") {
-    return `Session removed — was ${fmtDT(c.before?.date, c.before?.start_time)}–${c.before?.end_time || ""}`;
-  }
-  const before = `${fmtDT(c.before?.date, c.before?.start_time)}–${c.before?.end_time || ""}`;
-  const after = `${fmtDT(c.after?.date, c.after?.start_time)}–${c.after?.end_time || ""}`;
-  let durationNote = "";
-  if (c.before?.duration != null && c.after?.duration != null && c.before.duration !== c.after.duration) {
-    durationNote = ` (${c.before.duration}h → ${c.after.duration}h)`;
-  }
-  return `${before} → ${after}${durationNote}`;
-}
-
-function Metric({ label, value, icon: Icon, danger, testid }) {
+function Filter({ label, value, onChange, all, options, testid, className }) {
   return (
-    <Card
-      data-testid={testid}
-      className={`relative overflow-hidden rounded-md border p-6 transition-transform hover:-translate-y-0.5 ${
-        danger ? "border-red-300 bg-red-50/60" : "border-slate-200 bg-white"
-      }`}
-    >
-      <div className="flex items-start justify-between">
-        <span className="label-caps">{label}</span>
-        <div
-          className={`flex h-9 w-9 items-center justify-center rounded-md ${
-            danger ? "bg-red-100 text-red-600" : "bg-slate-100 text-slate-600"
-          }`}
-        >
-          <Icon className="h-[18px] w-[18px]" />
-        </div>
-      </div>
-      <div
-        className={`mt-4 font-display text-4xl font-black tracking-tighter ${
-          danger ? "text-red-600" : "text-slate-900"
-        }`}
-        data-testid={`${testid}-value`}
-      >
-        {value}
-      </div>
-      {danger && value > 0 && (
-        <span className="mt-1 inline-block text-xs font-medium text-red-500">
-          Requires attention
-        </span>
-      )}
-    </Card>
+    <Select value={value || ALL} onValueChange={(v) => onChange(v === ALL ? "" : v)}>
+      <SelectTrigger className={`h-9 bg-card ${className}`} aria-label={label} data-testid={testid}><SelectValue /></SelectTrigger>
+      <SelectContent>
+        <SelectItem value={ALL}>{all}</SelectItem>
+        {options.map((o) => <SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>)}
+      </SelectContent>
+    </Select>
   );
 }
-
-function ChartCard({ title, subtitle, children, testid }) {
-  return (
-    <Card className="rounded-md border-slate-200 p-6" data-testid={testid}>
-      <h3 className="font-display text-base font-bold text-slate-900">{title}</h3>
-      {subtitle && <p className="mt-0.5 text-xs text-slate-400">{subtitle}</p>}
-      <div className="mt-4">{children}</div>
-    </Card>
-  );
-}
-
-function ChartTooltip({ active, payload, label }) {
-  if (!active || !payload?.length) return null;
-  return (
-    <div className="rounded-md border border-slate-200 bg-white px-3 py-2 text-xs shadow-md">
-      {label && <div className="mb-0.5 font-medium text-slate-700">{label}</div>}
-      {payload.map((p) => (
-        <div key={p.dataKey || p.name} className="text-slate-600">
-          {p.name}: <span className="font-mono-data font-semibold text-slate-900">{p.value}</span>
-        </div>
-      ))}
-    </div>
-  );
-}
-
-const ACTIONS = [
-  { to: "/attendance", label: "Process Attendance", desc: "Upload Teams export & update tracker", icon: ClipboardCheck },
-  { to: "/calendar", label: "Open Calendar", desc: "View sessions & detect clashes", icon: CalendarDays },
-  { to: "/programs", label: "Manage Programs", desc: "Add or edit programs & sessions", icon: FolderKanban },
-  { to: "/sow", label: "Generate SOW", desc: "Mentor billing statements", icon: ReceiptText },
-];
 
 export default function Dashboard() {
+  const role = useAuth()?.user?.role;
   const [data, setData] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const [failed, setFailed] = useState(false);
   const [changes, setChanges] = useState([]);
-  const nav = useNavigate();
+  const [view, setView] = useState(null);
+  // Kept in the address, so going back from a program or a session returns to the same view.
+  const [params, setParams] = useSearchParams();
 
-  useEffect(() => {
-    api
-      .get("/dashboard")
-      .then((r) => setData(r.data))
-      .finally(() => setLoading(false));
-    api
-      .get("/schedule-changes/recent")
-      .then((r) => setChanges(r.data?.changes || []))
-      .catch(() => {});
+  const load = useCallback(() => {
+    setFailed(false);
+    api.get("/dashboard").then((r) => setData(r.data))
+      .catch((err) => { console.error("Failed to load the dashboard", err); setFailed(true); });
+    api.get("/schedule-changes/recent").then((r) => setChanges(r.data?.changes || []))
+      .catch((err) => console.error("Failed to load the schedule changes", err));
   }, []);
+  useEffect(() => { load(); }, [load]);
 
-  const healthPieData = data
-    ? ["green", "amber", "red"].map((k) => ({
-        key: k, name: HEALTH_LABELS[k], value: data.health_distribution?.[k] || 0,
-      }))
-    : [];
-  const hasHealthData = healthPieData.some((d) => d.value > 0);
+  const programs = useMemo(() => Object.fromEntries((data?.programs || []).map((p) => [p.id, p])), [data]);
 
-  // Cancellations get their own banner — they're the one schedule change that
-  // silently shrinks a SOW rather than just moving it, so they're easy to miss
-  // buried in a general list of reschedules.
-  const cancellations = changes.filter((c) => c.change_type === "cancelled");
-  const otherChanges = changes.filter((c) => c.change_type !== "cancelled");
+  if (failed) {
+    return <EmptyState icon={AlertTriangle} title="Couldn't load the dashboard" testid="dashboard-error" action={<Button variant="outline" onClick={load}>Try again</Button>} />;
+  }
+  if (!data) return <PageSkeleton tiles={5} charts={2} label="Loading the dashboard" />;
+
+  const today = monthOf(data.today);
+  const month = /^\d{4}-(0[1-9]|1[0-2])$/.test(params.get("month") || "") ? params.get("month") : today;
+  const filter = { client: params.get("client") || "", program: programs[params.get("program")] ? params.get("program") : "" };
+  const set = (patch) => setParams((p) => {
+    const next = new URLSearchParams(p);
+    for (const [k, v] of Object.entries(patch)) { if (v) next.set(k, v); else next.delete(k); }
+    return next;
+  }, { replace: true });
+
+  const label = monthLabel(month);
+  const clients = [...new Set(data.programs.map((p) => p.client).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+  const chosen = data.programs.filter((p) => inFilter(p, filter));
+  const ids = new Set(chosen.map((p) => p.id));
+  const sessions = data.sessions.filter((s) => ids.has(s.program_id));
+  const inMonth = sessions.filter((s) => monthOf(s.date) === month);
+  const clashes = data.clashes.filter((c) => monthOf(c.date) === month && c.program_ids.some((id) => ids.has(id)));
+  const t = tally(inMonth);
+  // Attendance taken before reminders began often wasn't linked to a program, so it isn't raised as a problem.
+  const owed = inMonth.some((s) => s.bucket === "pending" && s.state === "missing" && s.date >= data.reminders_start);
+  const comingUp = sessions.filter((s) => s.date >= data.today && s.bucket === "pending").slice(0, NEXT_SESSIONS);
+  const elsewhere = inMonth.length === 0 && nearestMonth(sessions, month);
+  const filtered = filter.client || filter.program;
+
+  const openMonth = (kind) => setView({ title: `Sessions in ${label}`, note: filtered ? "For the client or program you've chosen" : "Every program", sessions: kind ? inMonth : inMonth.filter(isCounted), kind });
+  const openProgram = (p) => setView({
+    title: programLabel(p), program: p, note: [p.owner_name && `Owner: ${p.owner_name}`, "sessions from the last 12 months on"].filter(Boolean).join(" · "),
+    sessions: data.sessions.filter((s) => s.program_id === p.id),
+  });
 
   return (
-    <div data-testid="dashboard-page">
-      <header className="mb-8">
-        <h1 className="font-display text-4xl font-bold tracking-tight text-slate-900">
-          Operations Dashboard
-        </h1>
-        <p className="mt-1 text-sm text-slate-500">
-          Live snapshot of programs, sessions and mentor activity.
-        </p>
-      </header>
-
-      {!loading && cancellations.length > 0 && (
-        <div className="mb-6 rounded-md border border-red-300 bg-red-50 px-4 py-3" data-testid="dashboard-cancellations">
-          <div className="flex items-center gap-2">
-            <Ban className="h-4 w-4 shrink-0 text-red-700" />
-            <span className="text-sm font-semibold text-red-900">
-              {cancellations.length} session{cancellations.length === 1 ? "" : "s"} cancelled in the last 7 days
-            </span>
-            <button
-              onClick={() => nav("/sow")}
-              className="ml-auto shrink-0 text-xs font-medium text-red-800 underline hover:text-red-900"
-            >
-              Review SOW impact
-            </button>
-          </div>
-          <ul className="mt-2 max-h-36 space-y-1 overflow-y-auto">
-            {cancellations.map((c) => (
-              <li key={c.id} className="flex items-center justify-between gap-3 text-xs" data-testid="cancellation-row">
-                <span className="min-w-0 truncate text-red-900">
-                  <span className="font-medium">{c.program_name}{c.topic ? ` — ${c.topic}` : ""}:</span> {describeChange(c)}
-                </span>
-                <span className="shrink-0 text-red-600">{timeAgo(c.changed_at)}</span>
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
-
-      {!loading && otherChanges.length > 0 && (
-        <div className="mb-6 rounded-md border border-amber-300 bg-amber-50 px-4 py-3" data-testid="dashboard-schedule-changes">
-          <div className="flex items-center gap-2">
-            <History className="h-4 w-4 shrink-0 text-amber-700" />
-            <span className="text-sm font-semibold text-amber-900">
-              {otherChanges.length} schedule change{otherChanges.length === 1 ? "" : "s"} in the last 7 days
-            </span>
-            <button
-              onClick={() => nav("/sow")}
-              className="ml-auto shrink-0 text-xs font-medium text-amber-800 underline hover:text-amber-900"
-            >
-              Review SOW impact
-            </button>
-          </div>
-          <ul className="mt-2 max-h-36 space-y-1 overflow-y-auto">
-            {otherChanges.map((c) => (
-              <li key={c.id} className="flex items-center justify-between gap-3 text-xs" data-testid="schedule-change-row">
-                <span className="min-w-0 truncate text-amber-900">
-                  <span className="font-medium">{c.program_name}{c.topic ? ` — ${c.topic}` : ""}:</span> {describeChange(c)}
-                </span>
-                <span className="shrink-0 text-amber-600">{timeAgo(c.changed_at)}</span>
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
-
-      {loading ? (
-        <div className="flex h-48 items-center justify-center text-slate-400">
-          <Loader2 className="h-6 w-6 animate-spin" />
-        </div>
-      ) : (
-        <>
-          <div className="grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-4">
-            <Metric testid="metric-programs" label="Total Active Programs" value={data.total_programs} icon={FolderKanban} />
-            <Metric testid="metric-sessions" label="Sessions This Week" value={data.sessions_this_week} icon={CalendarRange} />
-            <Metric testid="metric-mentors" label="Active Mentors" value={data.active_mentors} icon={Users} />
-            <Metric testid="metric-clashes" label="Clashes Detected" value={data.clashes_detected} icon={AlertTriangle} danger />
-          </div>
-
-          <div className="mt-6 grid grid-cols-1 gap-6 md:grid-cols-3">
-            <Metric testid="metric-avg-health" label="Avg Health Score" value={`${data.avg_health_score}%`} icon={Gauge} />
-            <Metric testid="metric-hours-month" label="Hours This Month" value={data.hours_this_month} icon={Clock} />
-            <Metric testid="metric-avg-attendance" label="Avg Attendance %" value={`${data.avg_attendance_pct}%`} icon={UserCheck} />
-          </div>
-
-          <section className="mt-10" data-testid="dashboard-charts">
-            <h2 className="mb-4 label-caps">Trends</h2>
-            <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
-              <div className="lg:col-span-2">
-                <ChartCard
-                  title="Sessions per Week"
-                  subtitle="Trailing 8 weeks"
-                  testid="chart-sessions-trend"
-                >
-                  {data.sessions_trend?.some((d) => d.sessions > 0) ? (
-                    <ResponsiveContainer width="100%" height={220}>
-                      <BarChart data={data.sessions_trend} margin={{ top: 8, right: 8, left: -20, bottom: 0 }}>
-                        <CartesianGrid vertical={false} stroke={GRID} />
-                        <XAxis dataKey="label" tick={AXIS_TICK} axisLine={{ stroke: GRID }} tickLine={false} />
-                        <YAxis tick={AXIS_TICK} axisLine={false} tickLine={false} width={28} allowDecimals={false} />
-                        <Tooltip content={<ChartTooltip />} cursor={{ fill: "#f1f5f9" }} />
-                        <Bar dataKey="sessions" name="Sessions" fill={ACCENT} radius={[4, 4, 0, 0]} maxBarSize={36} isAnimationActive={false} />
-                      </BarChart>
-                    </ResponsiveContainer>
-                  ) : (
-                    <div className="flex h-[220px] items-center justify-center text-sm text-slate-400">No sessions scheduled yet.</div>
-                  )}
-                </ChartCard>
-              </div>
-
-              <ChartCard title="Program Health" subtitle="Across all active programs" testid="chart-health-distribution">
-                {hasHealthData ? (
-                  <>
-                    <div className="relative">
-                      <ResponsiveContainer width="100%" height={180}>
-                        <PieChart>
-                          <Pie
-                            data={healthPieData}
-                            dataKey="value"
-                            nameKey="name"
-                            innerRadius={55}
-                            outerRadius={78}
-                            paddingAngle={healthPieData.filter((d) => d.value > 0).length > 1 ? 3 : 0}
-                            strokeWidth={0}
-                            isAnimationActive={false}
-                          >
-                            {healthPieData.map((d) => <Cell key={d.key} fill={HEALTH_COLORS[d.key]} />)}
-                          </Pie>
-                          <Tooltip content={<ChartTooltip />} />
-                        </PieChart>
-                      </ResponsiveContainer>
-                      <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center">
-                        <span className="font-display text-2xl font-black text-slate-900">{data.avg_health_score}%</span>
-                        <span className="text-[10px] uppercase tracking-wide text-slate-400">avg score</span>
-                      </div>
-                    </div>
-                    <ul className="mt-2 space-y-1.5">
-                      {healthPieData.map((d) => (
-                        <li key={d.key} className="flex items-center justify-between text-xs">
-                          <span className="flex items-center gap-2 text-slate-600">
-                            <span className="h-2 w-2 rounded-full" style={{ backgroundColor: HEALTH_COLORS[d.key] }} />
-                            {d.name}
-                          </span>
-                          <span className="font-mono-data font-semibold text-slate-800">{d.value}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  </>
-                ) : (
-                  <div className="flex h-[220px] items-center justify-center text-sm text-slate-400">No programs yet.</div>
-                )}
-              </ChartCard>
-            </div>
-
-            {data.mentor_workload?.length > 0 && (
-              <div className="mt-6">
-                <ChartCard title="Mentor Workload" subtitle="Sessions delivered, top 8 mentors" testid="chart-mentor-workload">
-                  <ResponsiveContainer width="100%" height={Math.max(180, data.mentor_workload.length * 34)}>
-                    <BarChart
-                      data={data.mentor_workload}
-                      layout="vertical"
-                      margin={{ top: 0, right: 28, left: 8, bottom: 0 }}
-                    >
-                      <CartesianGrid horizontal={false} stroke={GRID} />
-                      <XAxis type="number" tick={AXIS_TICK} axisLine={false} tickLine={false} allowDecimals={false} />
-                      <YAxis
-                        type="category"
-                        dataKey="mentor"
-                        tick={{ fontSize: 12, fill: "#475569" }}
-                        axisLine={false}
-                        tickLine={false}
-                        width={112}
-                      />
-                      <Tooltip content={<ChartTooltip />} cursor={{ fill: "#f1f5f9" }} />
-                      <Bar dataKey="sessions" name="Sessions" fill={ACCENT} radius={[0, 4, 4, 0]} maxBarSize={18} isAnimationActive={false}>
-                        <LabelList dataKey="sessions" position="right" style={{ fontSize: 11, fill: "#475569" }} />
-                      </Bar>
-                    </BarChart>
-                  </ResponsiveContainer>
-                </ChartCard>
-              </div>
+    <div className="space-y-5" data-testid="dashboard-page">
+      <PageHeader title="Dashboard" subtitle={role === "team_member" ? "Your programs, one month at a time." : "Every program, one month at a time."}
+        actions={(
+          <>
+            {clients.length > 1 && (
+              <Filter label="Client" value={filter.client} all="All clients" testid="filter-client" className="w-40"
+                options={clients.map((c) => ({ value: c, label: c }))}
+                onChange={(client) => set({ client, program: client && programs[filter.program]?.client !== client ? "" : filter.program })} />
             )}
-          </section>
+            {data.programs.length > 1 && (
+              <Filter label="Program" value={filter.program} all="All programs" testid="filter-program" className="w-56"
+                options={data.programs.filter((p) => inFilter(p, { client: filter.client })).map((p) => ({ value: p.id, label: programLabel(p) }))}
+                onChange={(program) => set({ program })} />
+            )}
+            {filtered && <Button variant="ghost" size="sm" className="h-9 px-2" onClick={() => set({ client: "", program: "" })} data-testid="filter-clear"><X className="mr-1 h-4 w-4" /> Clear</Button>}
+            <MonthStepper label={label} atStart={month <= monthOf(data.first_date)} onMove={(n) => set({ month: shiftMonth(month, n) })} />
+            {month !== today && <Button variant="outline" size="sm" className="h-9" onClick={() => set({ month: "" })} data-testid="month-today">This month</Button>}
+          </>
+        )} />
 
-          <section className="mt-10">
-            <h2 className="mb-4 label-caps">Quick Actions</h2>
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-              {ACTIONS.map((a) => {
-                const Icon = a.icon;
-                return (
-                  <button
-                    key={a.to}
-                    data-testid={`quick-action-${a.to.replace("/", "") || "home"}`}
-                    onClick={() => nav(a.to)}
-                    className="group flex flex-col rounded-md border border-slate-200 bg-white p-5 text-left transition-all hover:-translate-y-0.5 hover:border-slate-900"
-                  >
-                    <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-md bg-slate-900 text-white">
-                      <Icon className="h-5 w-5" />
-                    </div>
-                    <div className="font-semibold text-slate-900">{a.label}</div>
-                    <div className="mt-1 text-xs text-slate-500">{a.desc}</div>
-                    <ArrowRight className="mt-3 h-4 w-4 text-slate-300 transition-transform group-hover:translate-x-1 group-hover:text-slate-900" />
-                  </button>
-                );
-              })}
-            </div>
-          </section>
+      <ScheduleChanges changes={changes.filter((c) => !filtered || ids.has(c.program_id))} canOpen={role !== "viewer"} />
 
-          <section className="mt-10">
-            <h2 className="mb-4 label-caps">Program Health</h2>
-            <Card className="overflow-hidden rounded-md border-slate-200" data-testid="dashboard-health-table">
-              <div className="overflow-x-auto">
-                <table className="w-full text-sm">
-                  <thead>
-                    <tr className="text-left text-xs uppercase tracking-wider text-slate-400">
-                      <th className="px-5 py-3">Program</th>
-                      <th className="px-5 py-3">Client</th>
-                      <th className="px-5 py-3 text-right">Sessions</th>
-                      <th className="px-5 py-3 text-right">Health Score</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {data.programs?.length === 0 && (
-                      <tr><td colSpan={4} className="px-5 py-8 text-center text-sm text-slate-400">No programs yet.</td></tr>
-                    )}
-                    {data.programs?.map((p) => (
-                      <tr key={p.id} className="border-t border-slate-100" data-testid="dashboard-health-row">
-                        <td className="px-5 py-3 font-medium text-slate-800">{p.name}</td>
-                        <td className="px-5 py-3 text-slate-600">{p.client}</td>
-                        <td className="px-5 py-3 text-right font-mono-data text-slate-600">{p.session_count}</td>
-                        <td className="px-5 py-3 text-right">
-                          <HealthBadge health={p.health} testid={`dashboard-health-${p.id}`} />
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </Card>
-          </section>
-        </>
+      {elsewhere && (
+        <div className="flex flex-wrap items-center gap-3 rounded-md border bg-accent px-4 py-2.5 text-sm text-accent-foreground" data-testid="month-empty">
+          <CalendarDays className="h-4 w-4 shrink-0" /> No sessions in {label}.
+          <Button size="sm" className="h-7 text-xs" onClick={() => set({ month: elsewhere })} data-testid="month-elsewhere">Go to {monthLabel(elsewhere)}</Button>
+        </div>
       )}
+
+      <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5" data-testid="dashboard-tiles">
+        <StatTile testid="tile-sessions" icon={CalendarDays} label="Sessions" value={t.total} disabled={!t.total}
+          hint={t.total ? `${t.completed} completed, ${t.upcoming} still to come · ${t.hours} hours` : "Nothing scheduled"} onClick={() => openMonth()} />
+        <StatTile testid="tile-missing" icon={ClipboardX} label="Attendance missing" value={t.missing} disabled={!t.missing}
+          tone={owed ? "text-red-700" : undefined} accent={owed ? "border-t-red-500" : ""}
+          hint={(owed && "Held, but nothing is saved") || (t.missing ? `From before reminders start on ${fmtDate(data.reminders_start)}` : "Nothing is owed")} onClick={() => openMonth("missing")} />
+        <StatTile testid="tile-checking" icon={SearchCheck} label="Needs checking" value={t.checking} disabled={!t.checking}
+          tone={t.checking ? "text-amber-700" : undefined} accent={t.checking ? "border-t-amber-500" : ""}
+          hint={t.checking ? "An administrator decides if they count" : "Nothing to decide"} onClick={() => openMonth("checking")} />
+        <StatTile testid="tile-attendance" icon={UserCheck} label="Average attendance" value={t.attendance === null ? "–" : `${t.attendance}%`} disabled={!t.saved}
+          hint={t.saved ? `From ${t.saved} session${t.saved === 1 ? "" : "s"} with attendance` : "No attendance saved"}
+          onClick={() => setView({ title: `Attendance in ${label}`, note: "Lowest first", sessions: inMonth.filter(hasAttendance).sort((a, b) => presentPct(a) - presentPct(b)) })} />
+        <StatTile testid="tile-clashes" icon={AlertTriangle} label="Mentor clashes" value={clashes.length} disabled={!clashes.length}
+          tone={clashes.length ? "text-red-700" : undefined} accent={clashes.length ? "border-t-red-500" : ""}
+          hint={clashes.length ? "Two sessions at the same time" : "Nobody is double-booked"}
+          onClick={() => setView({ title: `Mentor clashes in ${label}`, note: "The same mentor is on two sessions at once", clashes })} />
+      </div>
+
+      <div className="grid grid-cols-1 gap-5 xl:grid-cols-3">
+        <div className="xl:col-span-2"><MonthsChart rows={trend(sessions, chartMonths(month, today))} month={month} onMonth={(m) => set({ month: m === today ? "" : m })} /></div>
+        <ComingUp sessions={comingUp} programs={programs} onOpen={openProgram} />
+        <div className="xl:col-span-2"><ProgramsTable programs={chosen.filter((p) => p.status !== "completed" || filter.program)} onOpen={openProgram} /></div>
+        <Mentors mentors={byMentor(inMonth)} month={label}
+          onOpen={(m) => setView({ title: m.name, note: `Sessions in ${label}`, sessions: inMonth.filter((s) => s.mentors.includes(m.name)) })} />
+      </div>
+
+      {view && <DetailSheet view={view} programs={programs} role={role} onClose={() => setView(null)} />}
     </div>
   );
 }

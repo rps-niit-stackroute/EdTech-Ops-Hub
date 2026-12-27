@@ -105,8 +105,8 @@ class TestNuvedaPreview:
 
 
 class TestNuvedaProcess:
-    def test_adds_new_sessions_and_returns_tracker(self, admin_client):
-        r = admin_client.post("/api/attendance/nuveda", files=_files(), data={"threshold": "50"})
+    def test_adds_new_sessions_and_returns_tracker(self, admin_client, scheduled_program):
+        r = admin_client.post("/api/attendance/nuveda", files=_files(), data={"threshold": "50", "program_id": scheduled_program["id"]})
         assert r.status_code == 200, r.text
         assert r.headers["content-type"].startswith(XLSX_CT)
         info = json.loads(unquote(r.headers["x-process-info"]))
@@ -119,10 +119,10 @@ class TestNuvedaProcess:
         wb = openpyxl.load_workbook(io.BytesIO(r.content))
         assert wb["Consolidated Report"].cell(1, 7).value == "Deep Dive (25-11-26)"
 
-    def test_selected_sessions_and_names(self, admin_client):
+    def test_selected_sessions_and_names(self, admin_client, scheduled_program):
         r = admin_client.post("/api/attendance/nuveda", files=_files(), data={
             "session_keys": ["2026-11-23T10:30", "2026-11-25T10:30"],
-            "session_names": ["Kickoff again", "Day 2"]})
+            "session_names": ["Kickoff again", "Day 2"], "program_id": scheduled_program["id"]})
         assert r.status_code == 200, r.text
         info = json.loads(unquote(r.headers["x-process-info"]))
         assert [d["session_name"] for d in info["days"]] == ["Kickoff again", "Day 2"]
@@ -132,22 +132,14 @@ class TestNuvedaProcess:
             "session_keys": ["2026-11-25T10:30"], "session_names": ["a", "b"]})
         assert r.status_code == 400
 
-    def test_feedback_needs_program(self, admin_client):
-        r = admin_client.post("/api/attendance/nuveda",
-                              files=_files(feedback=("fb.xlsx", _tracker_bytes(), XLSX_CT)))
-        assert r.status_code == 400
-        assert "Select a program" in r.json()["detail"]
-
-    def test_nothing_new_is_a_clear_400(self, admin_client):
+    def test_nothing_new_is_a_clear_400(self, admin_client, scheduled_program):
         r = admin_client.post("/api/attendance/nuveda", files=_files(), data={
-            "session_keys": ["2030-01-01T10:00"]})
+            "session_keys": ["2030-01-01T10:00"], "program_id": scheduled_program["id"]})
         assert r.status_code == 400
         assert "Not in this Nuveda report" in r.json()["detail"]
 
-    def test_saves_health_records_for_the_program(self, admin_client):
-        p = admin_client.post("/api/programs", json={"name": "Nuveda Health", "client": "Acme",
-                                                     "project_code": "NV-2", "team_member": "T",
-                                                     "mentors": ["Fac"]}).json()
+    def test_saves_attendance_records_for_the_program(self, admin_client, scheduled_program):
+        p = scheduled_program
         r = admin_client.post("/api/attendance/nuveda", files=_files(), data={"program_id": p["id"]})
         assert r.status_code == 200, r.text
         import os

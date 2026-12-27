@@ -21,7 +21,7 @@ jest.mock("sonner", () => ({ toast: { success: jest.fn(), error: jest.fn(), warn
 const PROGRAM = {
   id: "p1", name: "Test Program", client: "Acme", project_code: "P-001",
   team_member: "Owner1", mentors: ["Mentor A"], status: "active",
-  session_count: 3, health: { score: 80, color: "green" },
+  session_count: 3, progress: { total: 3, completed: 1, missing: 1, attendance_pct: 80, next: { date: "2027-01-20", start_time: "10:00" } },
 };
 
 function apiError(response) {
@@ -47,6 +47,22 @@ async function openProgramsTab() {
 }
 
 describe("Programs — deep link", () => {
+  test("?program=<id> opens that program's drawer", async () => {
+    mockDefaultApi();
+    const base = api.get.getMockImplementation();
+    api.get.mockImplementation((url) => (url === "/programs/p1"
+      ? Promise.resolve({ data: { ...PROGRAM, sessions: [] } }) : base(url)));
+    renderProgramsPage(["/programs?program=p1"]);
+    expect(await screen.findByTestId("reupload-schedule-input")).toBeInTheDocument();
+  });
+
+  test("?program=<id> for a program this user can't open explains why", async () => {
+    mockDefaultApi();
+    renderProgramsPage(["/programs?program=someone-elses"]);
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(expect.stringContaining("can't open that program")));
+    expect(screen.queryByTestId("program-edit-drawer")).not.toBeInTheDocument();
+  });
+
   test("?tab=mentors opens the Mentors tab directly", async () => {
     api.get.mockImplementation((url) => {
       if (url === "/programs") return Promise.resolve({ data: [PROGRAM] });
@@ -65,11 +81,49 @@ describe("Programs — Programs tab", () => {
     jest.clearAllMocks();
   });
 
-  test("lists programs with health and session count", async () => {
-    mockDefaultApi();
+  test("lists programs with how far along they are", async () => {
+    mockDefaultApi([PROGRAM, { ...PROGRAM, id: "p2", name: "New one", progress: { total: 0, completed: 0, missing: 0, attendance_pct: null, next: null } }]);
     await openProgramsTab();
-    expect(screen.getByText("Acme")).toBeInTheDocument();
-    expect(screen.getByText("3 sessions")).toBeInTheDocument();
+    expect(screen.getByTestId("program-progress")).toHaveTextContent("1 of 3 sessions completed1 missing attendance Next: 20 Jan 2027, 10:00");
+    expect(screen.getByText("No schedule yet")).toBeInTheDocument();
+  });
+
+  test("search and client narrow the list and the tab counts, and can be cleared", async () => {
+    mockDefaultApi([PROGRAM, { ...PROGRAM, id: "p2", name: "Second", client: "Beta", mentors: ["Ravi"] }]);
+    const user = userEvent.setup();
+    await openProgramsTab();
+    await user.type(screen.getByTestId("program-search"), "ravi");
+    expect(screen.getAllByTestId("program-card")).toHaveLength(1);
+    expect(screen.getByText("Second")).toBeInTheDocument();
+    expect(screen.getByTestId("status-tab-all")).toHaveTextContent("All 1");
+    await user.click(screen.getByTestId("program-client"));
+    await user.click(await screen.findByRole("option", { name: "Acme" }));
+    expect(screen.getByText("No programs match")).toBeInTheDocument();
+    await user.click(screen.getByTestId("clear-program-filters"));
+    expect(screen.getAllByTestId("program-card")).toHaveLength(2);
+  });
+
+  test("a failed load offers another try", async () => {
+    jest.spyOn(console, "error").mockImplementationOnce(() => {});
+    mockDefaultApi();
+    const base = api.get.getMockImplementation();
+    api.get.mockImplementation((url) => (url === "/programs" ? Promise.reject(new Error("down")) : base(url)));
+    const user = userEvent.setup();
+    renderProgramsPage();
+    expect(await screen.findByTestId("programs-error")).toBeInTheDocument();
+    api.get.mockImplementation(base);
+    await user.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByText("Test Program")).toBeInTheDocument();
+  });
+
+  test("the program's name opens it", async () => {
+    mockDefaultApi();
+    const base = api.get.getMockImplementation();
+    api.get.mockImplementation((url) => (url === "/programs/p1" ? Promise.resolve({ data: { ...PROGRAM, sessions: [] } }) : base(url)));
+    const user = userEvent.setup();
+    await openProgramsTab();
+    await user.click(screen.getByTestId("open-program"));
+    expect(await screen.findByTestId("reupload-schedule-input")).toBeInTheDocument();
   });
 
   test("empty state when there are no programs at all", async () => {

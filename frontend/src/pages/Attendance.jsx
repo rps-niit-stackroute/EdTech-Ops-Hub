@@ -1,15 +1,10 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { api } from "@/lib/api";
 import { toast } from "sonner";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Slider } from "@/components/ui/slider";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
-import {
-  Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
-} from "@/components/ui/select";
 import {
   FileSpreadsheet,
   Loader2,
@@ -25,28 +20,35 @@ import {
 import {
   FileDrop, extractErrorMessage, downloadBlob, Stat, FeedbackSummary,
 } from "@/components/AttendanceShared";
+import ProgramPicker, { useProgramPick } from "@/components/ProgramPicker";
+import SessionChoice, { SavedNotes, useAttendanceSessions } from "@/components/SessionChoice";
+import ThresholdControl, { useThreshold } from "@/components/ThresholdControl";
+import { fmtDate } from "@/lib/dates";
+import { EMPTY_ROW, resolveRows } from "@/lib/sessionPick";
 import NuvedaAttendance from "@/pages/NuvedaAttendance";
+
+// "/attendance?program=...&session=..." from My Workspace opens on that session.
+const linkedSession = () => new URLSearchParams(window.location.search).get("session");
 
 function SingleSessionTab() {
   const [tracker, setTracker] = useState(null);
   const [teams, setTeams] = useState(null);
-  const [sessionName, setSessionName] = useState("");
-  const [sessionDate, setSessionDate] = useState("");
-  const [threshold, setThreshold] = useState(50);
-  const [programs, setPrograms] = useState([]);
-  const [programId, setProgramId] = useState("");
+  const [row, setRow] = useState(() => ({ ...EMPTY_ROW, ref: linkedSession() }));
+  const pick = useProgramPick();
+  const { programId, setProgramId } = pick;
+  const cutoff = useThreshold(pick);
+  const list = useAttendanceSessions(pick);
+  const [session] = resolveRows([row], list.sessions);
+  const change = (patch) => setRow((r) => ({ ...r, ...patch }));
   const [status, setStatus] = useState("idle"); // idle | loading | success | error
   const [result, setResult] = useState(null);
   const [errorMsg, setErrorMsg] = useState("");
   const [blobUrl, setBlobUrl] = useState(null);
   const [detecting, setDetecting] = useState(false);
 
-  useEffect(() => {
-    api.get("/meta").then((r) => setPrograms(r.data.programs || [])).catch(() => {});
-  }, []);
-
   const handleTeamsChange = async (f) => {
     setTeams(f);
+    change({ fileDate: "", date: "", dateChoice: null, replace: false, done: false });
     if (!f) return;
     setDetecting(true);
     try {
@@ -54,10 +56,9 @@ function SingleSessionTab() {
       fd.append("teams", f);
       const r = await api.post("/attendance/detect-date", fd);
       if (r.data?.session_date) {
-        setSessionDate(r.data.session_date);
-        toast.success(`Session date auto-detected: ${r.data.session_date}`);
+        change({ fileDate: r.data.session_date });
       } else {
-        toast.info("Couldn't auto-detect date — please pick it manually.");
+        toast.info("Couldn't find a date in the file. Please choose the session yourself.");
       }
     } catch (err) {
       console.debug("Session date auto-detect failed", err);
@@ -72,17 +73,18 @@ function SingleSessionTab() {
     setErrorMsg("");
     setTracker(null);
     setTeams(null);
-    setSessionName("");
-    setSessionDate("");
-    setThreshold(50);
+    setRow(EMPTY_ROW);
+    cutoff.reset();
     setProgramId("");
     if (blobUrl) URL.revokeObjectURL(blobUrl);
     setBlobUrl(null);
   };
 
+  const ready = pick.ready && tracker && teams && !detecting && session.ready;
+
   const submit = async () => {
-    if (!tracker || !teams || !sessionName || !sessionDate) {
-      toast.error("Please fill all fields and upload both files.");
+    if (!ready) {
+      toast.error("Select a program with a schedule, upload both files and choose the session.");
       return;
     }
     setStatus("loading");
@@ -90,23 +92,28 @@ function SingleSessionTab() {
     const fd = new FormData();
     fd.append("tracker", tracker);
     fd.append("teams", teams);
-    fd.append("session_name", sessionName);
-    fd.append("session_date", sessionDate);
-    fd.append("threshold", String(threshold));
-    if (programId) fd.append("program_id", programId);
+    fd.append("session_name", session.name);
+    fd.append("session_date", session.date);
+    fd.append("schedule_ref", session.ref);
+    fd.append("replace", session.replace ? "1" : "");
+    fd.append("threshold", String(cutoff.threshold));
+    fd.append("program_id", programId);
     try {
       const res = await api.post("/attendance/update", fd, { responseType: "blob" });
       const info = JSON.parse(decodeURIComponent(res.headers["x-process-info"] || "%7B%7D"));
       const fname = decodeURIComponent(res.headers["x-output-filename"] || "updated_tracker.xlsx");
       const url = URL.createObjectURL(res.data);
       setBlobUrl(url);
-      setResult({ ...info, fname });
+      setResult({ ...info, fname, session_name: session.name, session_date: session.date });
       setStatus("success");
+      change({ done: true, replace: false });
+      list.reload();
       toast.success("Tracker updated successfully.");
     } catch (e) {
       const msg = await extractErrorMessage(e, "Processing failed.");
       setErrorMsg(msg);
       setStatus("error");
+      list.reload();
       toast.error(msg);
     }
   };
@@ -117,77 +124,37 @@ function SingleSessionTab() {
     <div className="grid grid-cols-1 gap-6 lg:grid-cols-5">
       <Card className="rounded-md border-slate-200 p-6 lg:col-span-3">
         <div className="space-y-5">
+          <ProgramPicker
+            pick={pick}
+            testid="attendance-program-select"
+            hint="Saves this session to the program's records. Its scheduled length also caps the attendance calculation, so a meeting left running late doesn't skew the numbers."
+          />
           <FileDrop id="tracker-file" label="Existing Tracker Excel (.xlsx)" accept=".xlsx" file={tracker} onChange={setTracker} testid="attendance-tracker-input" />
           <FileDrop id="teams-file" label="Teams Attendance Export (.csv / .xlsx)" accept=".csv,.xlsx" file={teams} onChange={handleTeamsChange} testid="attendance-teams-input" />
 
-          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-            <div>
-              <Label className="label-caps">Session Name</Label>
-              <Input
-                className="mt-2"
-                placeholder="e.g. Security By Design"
-                value={sessionName}
-                onChange={(e) => setSessionName(e.target.value)}
-                data-testid="attendance-session-name"
-              />
-            </div>
-            <div>
-              <Label className="label-caps flex items-center gap-1.5">
-                Session Date
-                {detecting && <Loader2 className="h-3 w-3 animate-spin text-blue-500" />}
-              </Label>
-              <Input
-                type="date"
-                className="mt-2"
-                value={sessionDate}
-                onChange={(e) => setSessionDate(e.target.value)}
-                data-testid="attendance-session-date"
-              />
-              <p className="mt-1 text-[11px] text-slate-400">Auto-detected from the Teams export · editable</p>
-            </div>
-          </div>
-
           <div>
-            <Label className="label-caps">Program (optional)</Label>
-            <Select value={programId} onValueChange={setProgramId}>
-              <SelectTrigger className="mt-2" data-testid="attendance-program-select">
-                <SelectValue placeholder="Select the program this session belongs to" />
-              </SelectTrigger>
-              <SelectContent>
-                {programs.map((p) => <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}
-              </SelectContent>
-            </Select>
-            <p className="mt-1 text-[11px] text-slate-400">
-              If this program has a scheduled session on the date above, its planned duration caps the
-              attendance/attentiveness calculation — so a meeting left running late, or ended early, doesn't skew the numbers.
+            <Label className="label-caps flex items-center gap-1.5">
+              Session
+              {detecting && <Loader2 className="h-3 w-3 animate-spin text-blue-500" />}
+            </Label>
+            <div className="mt-2">
+              <SessionChoice id="attendance" row={row} resolved={session} list={list} onChange={change} />
+            </div>
+            <p className="mt-1 text-[11px] text-slate-400" data-testid="attendance-file-date">
+              {row.fileDate
+                ? `The Teams file is from ${fmtDate(row.fileDate)}.`
+                : "Comes from the program's schedule, and is chosen for you when the Teams file's date matches one."}
             </p>
           </div>
 
-          <div>
-            <div className="flex items-center justify-between">
-              <Label className="label-caps">Attendance Threshold</Label>
-              <span className="font-mono-data text-sm font-semibold text-blue-600" data-testid="attendance-threshold-value">
-                {threshold}%
-              </span>
-            </div>
-            <Slider
-              className="mt-4"
-              min={0}
-              max={100}
-              step={5}
-              value={[threshold]}
-              onValueChange={(v) => setThreshold(v[0])}
-              data-testid="attendance-threshold-slider"
-            />
-            <p className="mt-2 text-xs text-slate-400">
-              A participant is marked <b>Present</b> if their in-meeting minutes ÷ session minutes ≥ threshold.
-            </p>
-          </div>
+          <ThresholdControl pick={pick} control={cutoff} id="attendance">
+            A participant is marked <b>Present</b> if their in-meeting minutes ÷ session minutes ≥ threshold.
+          </ThresholdControl>
 
           <Button
-            className="w-full bg-slate-900 hover:bg-slate-800"
+            className="w-full"
             onClick={submit}
-            disabled={status === "loading" || !tracker || !teams || !sessionName || !sessionDate}
+            disabled={status === "loading" || !ready}
             data-testid="attendance-process-btn"
           >
             {status === "loading" ? (
@@ -220,6 +187,8 @@ function SingleSessionTab() {
               <CheckCircle2 className="h-5 w-5" />
               <span className="font-semibold">Tracker updated</span>
             </div>
+            <p className="mt-1 text-xs text-slate-500">{result.session_name} · {fmtDate(result.session_date)}</p>
+            <SavedNotes d={result} />
             <div className="mt-4 grid grid-cols-3 gap-3 text-center">
               <Stat label="Enrolled" value={result.enrolled} />
               <Stat label="Present" value={result.present} className="text-green-600" />
@@ -308,7 +277,8 @@ function SingleSessionTab() {
               <span className="font-semibold">Processing failed</span>
             </div>
             <p className="mt-2 text-sm text-red-600">{errorMsg}</p>
-            <Button variant="outline" className="mt-4 w-full" onClick={reset}>
+            <p className="mt-2 text-xs text-slate-500">Nothing was saved. Your files and choices are still there.</p>
+            <Button variant="outline" className="mt-4 w-full" onClick={() => setStatus("idle")}>
               <RotateCcw className="mr-2 h-4 w-4" /> Try again
             </Button>
           </Card>
@@ -324,7 +294,7 @@ async function detectDayDate(row, setDays) {
     fd.append("teams", row.file);
     const r = await api.post("/attendance/detect-date", fd);
     setDays((d) => d.map((x) => (x.id === row.id
-      ? { ...x, sessionDate: r.data?.session_date || "", detecting: false }
+      ? { ...x, fileDate: r.data?.session_date || "", detecting: false }
       : x)));
   } catch (err) {
     console.debug("Session date auto-detect failed", err);
@@ -334,29 +304,25 @@ async function detectDayDate(row, setDays) {
 
 function BatchSessionTab() {
   const [tracker, setTracker] = useState(null);
-  const [sessionName, setSessionName] = useState("");
-  const [threshold, setThreshold] = useState(50);
-  const [days, setDays] = useState([]); // {id, file, sessionName, sessionDate, detecting}
-  const [programs, setPrograms] = useState([]);
-  const [programId, setProgramId] = useState("");
+  const [days, setDays] = useState([]); // EMPTY_ROW + {id, file, detecting}
+  const pick = useProgramPick();
+  const { programId, setProgramId } = pick;
+  const cutoff = useThreshold(pick);
+  const list = useAttendanceSessions(pick);
+  const sessions = resolveRows(days, list.sessions);
   const [feedback, setFeedback] = useState(null);
   const [status, setStatus] = useState("idle");
   const [result, setResult] = useState(null);
   const [errorMsg, setErrorMsg] = useState("");
   const [blobUrl, setBlobUrl] = useState(null);
 
-  useEffect(() => {
-    api.get("/meta").then((r) => setPrograms(r.data.programs || [])).catch(() => {});
-  }, []);
-
   const addFiles = (fileList) => {
     const files = Array.from(fileList || []);
     if (!files.length) return;
     const newRows = files.map((f) => ({
+      ...EMPTY_ROW,
       id: `${f.name}-${f.lastModified}-${crypto.randomUUID()}`,
       file: f,
-      sessionName,
-      sessionDate: "",
       detecting: true,
     }));
     setDays((d) => [...d, ...newRows]);
@@ -371,8 +337,7 @@ function BatchSessionTab() {
     setResult(null);
     setErrorMsg("");
     setTracker(null);
-    setSessionName("");
-    setThreshold(50);
+    cutoff.reset();
     setDays([]);
     setProgramId("");
     setFeedback(null);
@@ -380,29 +345,26 @@ function BatchSessionTab() {
     setBlobUrl(null);
   };
 
-  const allValid = tracker && days.length > 0 && days.every((d) => d.sessionName && d.sessionDate)
-    && (!feedback || programId);
+  const allValid = pick.ready && tracker && days.length > 0 && !days.some((d) => d.detecting) && sessions.every((d) => d.ready);
 
   const submit = async () => {
     if (!allValid) {
-      if (feedback && !programId) {
-        toast.error("Select a program so feedback can be matched against its schedule.");
-      } else {
-        toast.error("Upload a tracker and make sure every day has a session name and date.");
-      }
+      toast.error("Select a program with a schedule, upload a tracker, and choose the session for every file.");
       return;
     }
     setStatus("loading");
     setErrorMsg("");
     const fd = new FormData();
     fd.append("tracker", tracker);
-    days.forEach((d) => {
+    days.forEach((d, i) => {
       fd.append("teams_files", d.file);
-      fd.append("session_names", d.sessionName);
-      fd.append("session_dates", d.sessionDate);
+      fd.append("session_names", sessions[i].name);
+      fd.append("session_dates", sessions[i].date);
+      fd.append("schedule_refs", sessions[i].ref);
+      fd.append("replaces", sessions[i].replace ? "1" : "");
     });
-    fd.append("threshold", String(threshold));
-    if (programId) fd.append("program_id", programId);
+    fd.append("threshold", String(cutoff.threshold));
+    fd.append("program_id", programId);
     if (feedback) fd.append("feedback", feedback);
     try {
       const res = await api.post("/attendance/update-batch", fd, { responseType: "blob" });
@@ -412,11 +374,14 @@ function BatchSessionTab() {
       setBlobUrl(url);
       setResult({ ...info, fname });
       setStatus("success");
+      setDays((d) => d.map((x) => ({ ...x, done: true, replace: false })));
+      list.reload();
       toast.success(`${info.sessions_processed} day(s) consolidated into one tracker.`);
     } catch (e) {
       const msg = await extractErrorMessage(e, "Processing failed.");
       setErrorMsg(msg);
       setStatus("error");
+      list.reload();
       toast.error(msg);
     }
   };
@@ -427,21 +392,12 @@ function BatchSessionTab() {
     <div className="grid grid-cols-1 gap-6 lg:grid-cols-5">
       <Card className="rounded-md border-slate-200 p-6 lg:col-span-3">
         <div className="space-y-5">
+          <ProgramPicker
+            pick={pick}
+            testid="batch-program-select"
+            hint="Saves every day to the program's records. Each day's scheduled length also caps its attendance calculation, so a meeting left running late doesn't skew the numbers."
+          />
           <FileDrop id="batch-tracker-file" label="Existing Tracker Excel (.xlsx)" accept=".xlsx" file={tracker} onChange={setTracker} testid="batch-tracker-input" />
-
-          <div>
-            <Label className="label-caps">Default Session Name</Label>
-            <Input
-              className="mt-2"
-              placeholder="e.g. Security By Design"
-              value={sessionName}
-              onChange={(e) => setSessionName(e.target.value)}
-              data-testid="batch-session-name"
-            />
-            <p className="mt-1 text-[11px] text-slate-400">
-              Applied to newly added days below — each day's name stays individually editable.
-            </p>
-          </div>
 
           <div>
             <Label className="label-caps">Teams Exports — one or more days</Label>
@@ -470,58 +426,30 @@ function BatchSessionTab() {
 
           {days.length > 0 && (
             <div className="space-y-2" data-testid="batch-day-list">
-              {days.map((d) => (
-                <div key={d.id} className="flex flex-wrap items-center gap-2 rounded-md border border-slate-200 bg-slate-50 p-3" data-testid="batch-day-row">
-                  <FileSpreadsheet className="h-4 w-4 shrink-0 text-blue-500" />
-                  <div className="min-w-[8rem] max-w-[10rem] flex-1 truncate text-xs text-slate-500" title={d.file.name}>
-                    {d.file.name}
+              {days.map((d, i) => (
+                <div key={d.id} className="rounded-md border border-slate-200 bg-slate-50 p-3" data-testid="batch-day-row">
+                  <div className="mb-2 flex items-center gap-2">
+                    <FileSpreadsheet className="h-4 w-4 shrink-0 text-blue-500" />
+                    <div className="min-w-0 flex-1 truncate text-xs text-slate-500" title={d.file.name}>{d.file.name}</div>
+                    <span className="shrink-0 font-mono-data text-xs text-slate-500" data-testid="batch-day-date">
+                      {d.detecting ? <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-500" /> : fmtDate(d.fileDate) || "No date in the file"}
+                    </span>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      className="h-8 w-8 shrink-0 p-0 text-red-500 hover:text-red-600"
+                      onClick={() => removeDay(d.id)}
+                      aria-label={`Remove ${d.file.name}`}
+                      data-testid="batch-day-remove"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </Button>
                   </div>
-                  <Input
-                    className="h-8 w-36 text-xs"
-                    placeholder="Session name"
-                    value={d.sessionName}
-                    onChange={(e) => updateDay(d.id, { sessionName: e.target.value })}
-                    data-testid="batch-day-name"
-                  />
-                  <div className="relative flex items-center">
-                    <Input
-                      type="date"
-                      className="h-8 w-36 text-xs"
-                      value={d.sessionDate}
-                      onChange={(e) => updateDay(d.id, { sessionDate: e.target.value })}
-                      data-testid="batch-day-date"
-                    />
-                    {d.detecting && <Loader2 className="ml-1.5 h-3.5 w-3.5 animate-spin text-blue-500" />}
-                  </div>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    className="h-8 w-8 shrink-0 p-0 text-red-500 hover:text-red-600"
-                    onClick={() => removeDay(d.id)}
-                    data-testid="batch-day-remove"
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </Button>
+                  <SessionChoice id="batch-day" row={d} resolved={sessions[i]} list={list} onChange={(patch) => updateDay(d.id, patch)} />
                 </div>
               ))}
             </div>
           )}
-
-          <div>
-            <Label className="label-caps">Program (optional)</Label>
-            <Select value={programId} onValueChange={setProgramId}>
-              <SelectTrigger className="mt-2" data-testid="batch-program-select">
-                <SelectValue placeholder="Select the program these sessions belong to" />
-              </SelectTrigger>
-              <SelectContent>
-                {programs.map((p) => <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}
-              </SelectContent>
-            </Select>
-            <p className="mt-1 text-[11px] text-slate-400">
-              Needed for the Feedback Export below. It also lets each day's attendance/attentiveness be
-              capped at that day's scheduled duration, so a meeting left running late doesn't skew the numbers.
-            </p>
-          </div>
 
           <div className="rounded-md border border-slate-200 p-4">
             <div className="flex items-center gap-2">
@@ -545,27 +473,10 @@ function BatchSessionTab() {
             </div>
           </div>
 
-          <div>
-            <div className="flex items-center justify-between">
-              <Label className="label-caps">Attendance Threshold</Label>
-              <span className="font-mono-data text-sm font-semibold text-blue-600" data-testid="batch-threshold-value">
-                {threshold}%
-              </span>
-            </div>
-            <Slider
-              className="mt-4"
-              min={0}
-              max={100}
-              step={5}
-              value={[threshold]}
-              onValueChange={(v) => setThreshold(v[0])}
-              data-testid="batch-threshold-slider"
-            />
-            <p className="mt-2 text-xs text-slate-400">Applied to every day in this batch.</p>
-          </div>
+          <ThresholdControl pick={pick} control={cutoff} id="batch">Applied to every day in this batch.</ThresholdControl>
 
           <Button
-            className="w-full bg-slate-900 hover:bg-slate-800"
+            className="w-full"
             onClick={submit}
             disabled={status === "loading" || !allValid}
             data-testid="batch-process-btn"
@@ -612,13 +523,14 @@ function BatchSessionTab() {
                 <div key={`${d.session_name}-${d.session_date}`} className="rounded-md border border-slate-200 p-3" data-testid="batch-day-summary">
                   <div className="flex items-center justify-between text-sm font-medium text-slate-800">
                     <span className="truncate">{d.session_name}</span>
-                    <span className="shrink-0 font-mono-data text-xs text-slate-400">{d.session_date}</span>
+                    <span className="shrink-0 font-mono-data text-xs text-slate-400">{fmtDate(d.session_date)}</span>
                   </div>
                   <div className="mt-2 grid grid-cols-3 gap-2 text-center">
                     <Stat label="Enrolled" value={d.enrolled} />
                     <Stat label="Present" value={d.present} className="text-green-600" />
                     <Stat label="Absent" value={d.absent} className="text-red-600" />
                   </div>
+                  <SavedNotes d={d} />
                   {d.unmatched?.length > 0 && (
                     <p className="mt-2 text-xs text-amber-700">
                       {d.unmatched.length} unmatched name(s) in this file.
@@ -662,7 +574,8 @@ function BatchSessionTab() {
               <span className="font-semibold">Processing failed</span>
             </div>
             <p className="mt-2 text-sm text-red-600">{errorMsg}</p>
-            <Button variant="outline" className="mt-4 w-full" onClick={reset}>
+            <p className="mt-2 text-xs text-slate-500">Nothing was saved. Your files and choices are still there.</p>
+            <Button variant="outline" className="mt-4 w-full" onClick={() => setStatus("idle")}>
               <RotateCcw className="mr-2 h-4 w-4" /> Try again
             </Button>
           </Card>
@@ -675,16 +588,12 @@ function BatchSessionTab() {
 function FeedbackOnlyTab() {
   const [tracker, setTracker] = useState(null);
   const [feedback, setFeedback] = useState(null);
-  const [programs, setPrograms] = useState([]);
-  const [programId, setProgramId] = useState("");
+  const pick = useProgramPick();
+  const { programId, setProgramId } = pick;
   const [status, setStatus] = useState("idle"); // idle | loading | success | error
   const [result, setResult] = useState(null);
   const [errorMsg, setErrorMsg] = useState("");
   const [blobUrl, setBlobUrl] = useState(null);
-
-  useEffect(() => {
-    api.get("/meta").then((r) => setPrograms(r.data.programs || [])).catch(() => {});
-  }, []);
 
   const reset = () => {
     setStatus("idle");
@@ -697,11 +606,11 @@ function FeedbackOnlyTab() {
     setBlobUrl(null);
   };
 
-  const canSubmit = tracker && feedback && programId;
+  const canSubmit = tracker && feedback && pick.ready;
 
   const submit = async () => {
     if (!canSubmit) {
-      toast.error("Upload a tracker and a feedback export, and select a program.");
+      toast.error("Select a program with a schedule, then upload a tracker and a feedback export.");
       return;
     }
     setStatus("loading");
@@ -733,27 +642,16 @@ function FeedbackOnlyTab() {
     <div className="grid grid-cols-1 gap-6 lg:grid-cols-5">
       <Card className="rounded-md border-slate-200 p-6 lg:col-span-3">
         <div className="space-y-5">
+          <ProgramPicker
+            pick={pick}
+            testid="feedback-program-select"
+            hint="Each submission's date, module and mentor are looked up from this program's schedule; dates already in the Feedback sheet are skipped. No attendance is calculated here."
+          />
           <FileDrop id="fb-tracker-file" label="Existing Tracker Excel (.xlsx)" accept=".xlsx" file={tracker} onChange={setTracker} testid="feedback-tracker-input" />
           <FileDrop id="fb-feedback-file" label="Feedback Export (.xlsx)" accept=".xlsx" file={feedback} onChange={setFeedback} testid="feedback-feedback-input" />
 
-          <div>
-            <Label className="label-caps">Program</Label>
-            <Select value={programId} onValueChange={setProgramId}>
-              <SelectTrigger className="mt-2" data-testid="feedback-program-select">
-                <SelectValue placeholder="Select the program this feedback belongs to" />
-              </SelectTrigger>
-              <SelectContent>
-                {programs.map((p) => <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}
-              </SelectContent>
-            </Select>
-            <p className="mt-1 text-[11px] text-slate-400">
-              Each submission's date, module and mentor are looked up from this program's schedule; dates
-              already in the Feedback sheet are skipped. No attendance is calculated here.
-            </p>
-          </div>
-
           <Button
-            className="w-full bg-slate-900 hover:bg-slate-800"
+            className="w-full"
             onClick={submit}
             disabled={status === "loading" || !canSubmit}
             data-testid="feedback-process-btn"
@@ -813,7 +711,8 @@ function FeedbackOnlyTab() {
               <span className="font-semibold">Processing failed</span>
             </div>
             <p className="mt-2 text-sm text-red-600">{errorMsg}</p>
-            <Button variant="outline" className="mt-4 w-full" onClick={reset}>
+            <p className="mt-2 text-xs text-slate-500">Nothing was saved. Your files and choices are still there.</p>
+            <Button variant="outline" className="mt-4 w-full" onClick={() => setStatus("idle")}>
               <RotateCcw className="mr-2 h-4 w-4" /> Try again
             </Button>
           </Card>

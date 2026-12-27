@@ -30,12 +30,12 @@ const SESSION = {
   project_code: "P-1", team_member: "Owner", has_clash: false,
 };
 
-function mockDefaultApi({ sessions = [SESSION], clashes = [] } = {}) {
+function mockDefaultApi({ sessions = [SESSION], clashes = [], programs = [{ id: "p1", name: "Prog" }] } = {}) {
   api.get.mockImplementation((url) => {
     if (url.startsWith("/calendar")) return Promise.resolve({ data: { sessions, clashes } });
     if (url === "/meta") {
       return Promise.resolve({
-        data: { mentors: ["Mentor A"], team_members: ["Owner"], programs: [{ id: "p1", name: "Prog" }] },
+        data: { mentors: ["Mentor A"], team_members: ["Owner"], programs },
       });
     }
     if (url === "/mentor-unavailability") return Promise.resolve({ data: [] });
@@ -46,6 +46,22 @@ function mockDefaultApi({ sessions = [SESSION], clashes = [] } = {}) {
 describe("CalendarPage", () => {
   beforeEach(() => {
     jest.clearAllMocks();
+  });
+
+  test("programs of the same name are told apart by client", async () => {
+    mockDefaultApi({
+      sessions: [SESSION, { ...SESSION, id: "s2", program_id: "p2", client: "Globex " }],
+      programs: [{ id: "p1", name: "Prog", client: "Acme" }, { id: "p2", name: "Prog", client: "Globex" }],
+    });
+    const user = userEvent.setup();
+    renderCalendarPage();
+    const legend = await screen.findByTestId("calendar-legend");
+    expect(legend).toHaveTextContent("Prog - Acme");
+    expect(legend).toHaveTextContent("Prog - Globex");
+    await user.click(screen.getByTestId("filter-program"));
+    await user.click(await screen.findByRole("option", { name: "Prog - Globex" }));
+    expect(screen.getByTestId("filter-program")).toHaveTextContent("Prog - Globex");
+    expect(screen.getByTestId("calendar-legend")).not.toHaveTextContent("Acme");
   });
 
   test("mentor unavailability banner opens a panel with a link to manage it", async () => {

@@ -8,7 +8,7 @@ export default function RequireAuth({ children, adminOnly = false }) {
 
   if (loading) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[#f8f9fa]">
+      <div className="flex min-h-screen items-center justify-center bg-background">
         <Loader2 className="h-6 w-6 animate-spin text-slate-400" />
       </div>
     );

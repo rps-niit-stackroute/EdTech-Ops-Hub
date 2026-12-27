@@ -175,7 +175,7 @@ export default function ProvisionPanel() {
               Mentors billed separately from the regular Mentor SOW. Their sessions are excluded from it automatically.
             </p>
           </div>
-          <Button className="bg-slate-900 hover:bg-slate-800" onClick={openAddMentor} data-testid="add-provision-mentor-btn">
+          <Button onClick={openAddMentor} data-testid="add-provision-mentor-btn">
             <UserPlus className="mr-2 h-4 w-4" /> Add Mentor
           </Button>
         </div>
@@ -245,7 +245,7 @@ export default function ProvisionPanel() {
             </div>
           </div>
           <DialogFooter>
-            <Button className="bg-slate-900 hover:bg-slate-800" onClick={saveMentor} disabled={savingMentor} data-testid="provision-mentor-save-btn">
+            <Button onClick={saveMentor} disabled={savingMentor} data-testid="provision-mentor-save-btn">
               {savingMentor ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null} Save
             </Button>
           </DialogFooter>
@@ -281,7 +281,7 @@ export default function ProvisionPanel() {
             </Button>
           </div>
           <div className="flex items-end">
-            <Button className="w-full bg-slate-900 hover:bg-slate-800" onClick={generate} disabled={loading} data-testid="provision-generate-btn">
+            <Button className="w-full" onClick={generate} disabled={loading} data-testid="provision-generate-btn">
               {loading ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <FileSpreadsheet className="mr-2 h-4 w-4" />}
               Generate
             </Button>
@@ -314,7 +314,7 @@ export default function ProvisionPanel() {
             </div>
           </div>
           <DialogFooter>
-            <Button className="bg-slate-900 hover:bg-slate-800" onClick={saveCharge} disabled={savingCharge} data-testid="charge-save-btn">
+            <Button onClick={saveCharge} disabled={savingCharge} data-testid="charge-save-btn">
               {savingCharge ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null} Add Charge
             </Button>
           </DialogFooter>
@@ -350,7 +350,7 @@ export default function ProvisionPanel() {
             <div className="overflow-x-auto">
               <table className="w-full text-sm">
                 <thead>
-                  <tr className="bg-slate-900 text-left text-xs uppercase tracking-wider text-white">
+                  <tr className="bg-primary text-left text-xs uppercase tracking-wider text-white">
                     <th className="px-4 py-2.5 font-semibold">Trainer</th>
                     <th className="px-4 py-2.5 text-right font-semibold">Duration Hours</th>
                     <th className="px-4 py-2.5 text-right font-semibold">Cost / hr</th>

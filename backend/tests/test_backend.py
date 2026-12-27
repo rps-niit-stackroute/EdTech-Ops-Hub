@@ -26,12 +26,10 @@ class TestDashboard:
         r = s.get(f"{API}/dashboard", timeout=30)
         assert r.status_code == 200, r.text
         d = r.json()
-        for k in ("total_programs", "sessions_this_week",
-                 "active_mentors", "clashes_detected", "total_sessions"):
+        for k in ("today", "programs", "sessions", "clashes"):
             assert k in d
-        assert d["total_programs"] >= 4
-        assert d["clashes_detected"] >= 1
-        assert d["active_mentors"] >= 4
+        assert len(d["programs"]) >= 4
+        assert len(d["clashes"]) >= 1
 
 
 # --------------------------- Programs CRUD ---------------------------

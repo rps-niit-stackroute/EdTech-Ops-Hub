@@ -1,4 +1,4 @@
-"""Tests for the 5 new features: Health Score, Availability, Auth/Roles, Audit, Backup."""
+"""Tests for Availability, Auth/Roles, Audit, Backup."""
 import io
 import os
 import zipfile
@@ -59,53 +59,6 @@ def admin():
         r = s.post(f"{API}/auth/login", json={"username": ADMIN_USER, "password": NEW_ADMIN_PASS}, timeout=15)
     assert r.status_code == 200, f"admin login failed: {r.text}"
     return s
-
-
-# --------------------------- FEATURE 1: Health ---------------------------
-class TestHealth:
-    def test_dashboard_includes_health_per_program(self, anon):
-        r = anon.get(f"{API}/dashboard", timeout=20)
-        assert r.status_code == 200
-        d = r.json()
-        assert "programs" in d and len(d["programs"]) >= 4
-        for p in d["programs"]:
-            h = p["health"]
-            for k in ("score", "color", "attendance", "attentiveness", "completion"):
-                assert k in h
-            assert h["color"] in ("green", "amber", "red")
-            if h["score"] >= 75:
-                assert h["color"] == "green"
-            elif h["score"] >= 50:
-                assert h["color"] == "amber"
-            else:
-                assert h["color"] == "red"
-
-    def test_seeded_health_buckets(self, anon):
-        d = anon.get(f"{API}/dashboard", timeout=20).json()
-        by_name = {p["name"]: p["health"] for p in d["programs"]}
-        # Spec: CTS ~76 green, UST ~57 amber, Lowes(EBC)/DXC red
-        cts = next((v for k, v in by_name.items() if "CTS" in k.upper()), None)
-        ust = next((v for k, v in by_name.items() if "UST" in k.upper()), None)
-        dxc = next((v for k, v in by_name.items() if "DXC" in k.upper()), None)
-        # 4th seeded program is "Engineering Beyond Code Program" (Lowes per spec)
-        ebc = next((v for k, v in by_name.items()
-                    if "ENGINEERING BEYOND" in k.upper() or "LOW" in k.upper()), None)
-        assert cts and cts["color"] == "green", f"CTS health: {cts}"
-        assert ust and ust["color"] == "amber", f"UST health: {ust}"
-        assert dxc and dxc["color"] == "red", f"DXC health: {dxc}"
-        assert ebc and ebc["color"] == "red", f"EBC/Lowes health: {ebc}"
-        # Color counts: 1 green, 1 amber, 2 red
-        colors = [p["health"]["color"] for p in d["programs"]]
-        assert colors.count("green") >= 1
-        assert colors.count("amber") >= 1
-        assert colors.count("red") >= 2
-
-    def test_health_equal_weight_math(self, anon):
-        d = anon.get(f"{API}/dashboard", timeout=20).json()
-        for p in d["programs"]:
-            h = p["health"]
-            expected = round((h["attendance"] + h["attentiveness"] + h["completion"]) / 3.0, 1)
-            assert abs(expected - h["score"]) <= 0.2, f"{p['name']} math off: {h}"
 
 
 # --------------------------- FEATURE 2: Availability ---------------------------

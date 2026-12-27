@@ -14,6 +14,17 @@ describe("MultiSelect", () => {
     expect(screen.getByTestId("ms")).toHaveTextContent("A");
   });
 
+  test("shows the label (not the stored value) of a single selected option", () => {
+    render(<MultiSelect options={[{ value: "CD", label: "C&D" }, { value: "DAI", label: "D&AI" }]}
+      selected={["CD"]} onChange={jest.fn()} testid="ms" />);
+    expect(screen.getByTestId("ms")).toHaveTextContent("C&D");
+  });
+
+  test("falls back to the raw value when it has no matching option", () => {
+    render(<MultiSelect options={[{ value: "CD", label: "C&D" }]} selected={["ZZ"]} onChange={jest.fn()} testid="ms" />);
+    expect(screen.getByTestId("ms")).toHaveTextContent("ZZ");
+  });
+
   test("shows a count once more than one is selected", () => {
     render(<MultiSelect options={["A", "B", "C"]} selected={["A", "B"]} onChange={jest.fn()} testid="ms" />);
     expect(screen.getByTestId("ms")).toHaveTextContent("2 selected");

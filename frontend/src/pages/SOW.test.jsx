@@ -25,9 +25,9 @@ const SOW_DATA = {
   changes: [],
 };
 
-function mockApi({ sow = SOW_DATA, history = [] } = {}) {
+function mockApi({ sow = SOW_DATA, history = [], meta = META } = {}) {
   api.get.mockImplementation((url) => {
-    if (url === "/meta") return Promise.resolve({ data: META });
+    if (url === "/meta") return Promise.resolve({ data: meta });
     if (url.startsWith("/sow?")) return Promise.resolve({ data: sow });
     if (url === "/sow/history") return Promise.resolve({ data: { history } });
     return Promise.reject(new Error("unexpected " + url));
@@ -42,6 +42,24 @@ beforeEach(() => {
 });
 
 describe("SOW — Mentor SOW tab", () => {
+  test("says which sessions were left out for having no mentor", async () => {
+    mockApi({ sow: { ...SOW_DATA, no_mentor: [{ program_id: "p1", program_name: "Prog", date: "2026-05-06", module: "Module 2" }] } });
+    const user = userEvent.setup();
+    render(<Sow />);
+    await user.click(screen.getByTestId("sow-generate-btn"));
+    expect(await screen.findByTestId("sow-no-mentor")).toHaveTextContent("06 May 2026 · Module 2 · Prog");
+  });
+
+  test("programs of the same name are told apart by client", async () => {
+    mockApi({ meta: { mentors: [], programs: [{ id: "p1", name: "Prog", client: "Acme" }, { id: "p2", name: "Prog", client: "Globex" }] } });
+    const user = userEvent.setup();
+    render(<Sow />);
+    await user.click(screen.getByTestId("sow-programs"));
+    await waitFor(() => expect(screen.getAllByTestId("sow-programs-option").map((o) => o.textContent)).toEqual(["Prog - Acme", "Prog - Globex"]));
+    await user.click(screen.getAllByTestId("sow-programs-option")[1]);
+    expect(screen.getByTestId("sow-programs")).toHaveTextContent("Prog - Globex");
+  });
+
   test("generating a SOW shows the preview table", async () => {
     mockApi();
     const user = userEvent.setup();

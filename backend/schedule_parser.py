@@ -250,5 +250,8 @@ def _parse_sheet(ws):
                 "duration": duration,
                 "topic": topic,
                 "mentor_name": mentor,
+                # Whether the sheet has a mentor column at all: a blank cell in one means
+                # "nobody", which is not the same as a schedule that never says.
+                "mentor_listed": bool(cols["mentor_cols"]),
             })
     return sessions

@@ -34,7 +34,7 @@ export default function ChangePassword() {
   };
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-[#0A0A0A] px-4">
+    <div className="flex min-h-screen items-center justify-center bg-nav px-4">
       <div className="w-full max-w-sm">
         <div className="mb-6 text-center">
           <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-xl bg-amber-500">
@@ -56,7 +56,7 @@ export default function ChangePassword() {
             <Label className="text-xs uppercase tracking-wider text-slate-400">Confirm New Password</Label>
             <Input type="password" className="mt-2 border-white/10 bg-white/5 text-white" value={confirm} onChange={(e) => setConfirm(e.target.value)} data-testid="cp-confirm" />
           </div>
-          <Button type="submit" className="w-full bg-amber-500 hover:bg-amber-600" disabled={loading} data-testid="cp-submit">
+          <Button type="submit" className="w-full bg-blue-600 hover:bg-blue-700" disabled={loading} data-testid="cp-submit">
             {loading ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <KeyRound className="mr-2 h-4 w-4" />}
             Update Password
           </Button>

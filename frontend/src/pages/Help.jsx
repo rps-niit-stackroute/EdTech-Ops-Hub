@@ -1,6 +1,7 @@
 import { Card } from "@/components/ui/card";
 import {
   CalendarDays,
+  ClipboardCheck,
   ReceiptText,
   BookOpen,
   FileSpreadsheet,
@@ -11,7 +12,7 @@ function Section({ icon: Icon, title, children, testid }) {
   return (
     <Card className="rounded-md border-slate-200 p-6" data-testid={testid}>
       <div className="mb-3 flex items-center gap-2.5">
-        <div className="flex h-9 w-9 items-center justify-center rounded-md bg-slate-900 text-white">
+        <div className="flex h-9 w-9 items-center justify-center rounded-md bg-primary text-white">
           <Icon className="h-[18px] w-[18px]" />
         </div>
         <h2 className="font-display text-lg font-bold text-slate-900">{title}</h2>
@@ -42,10 +43,12 @@ export default function Help() {
       <div className="space-y-6">
         <Section icon={BookOpen} title="What's in this tool" testid="help-overview">
           <ul className="list-disc space-y-1.5 pl-5">
-            <li><b>Dashboard</b> — a live snapshot: active programs, sessions this week, mentor clashes, program health scores, and a rolling 7-day list of any schedule edits that may affect billing.</li>
+            <li><b>My Workspace</b> — your to-do list (attendance not added yet, sessions with no mentor or module name, SOWs to download), your programs, and notes only you can see.</li>
+            <li><b>Dashboard</b> — one month at a time, for every program or just one client or program: sessions held and still to come, missing attendance, clashes, mentor hours, what's coming up, and schedule changes from the last 7 days. Click any number, chart bar or program to see the sessions behind it.</li>
             <li><b>Attendance</b> — append one Teams session at a time, or consolidate several days (and optionally a feedback-form export) into one tracker in a single pass. Attendance/Attentiveness columns are appended automatically, matching the tracker's existing formatting and highlighting rows that need attention.</li>
             <li><b>Calendar</b> — upload a program's schedule (or add sessions one at a time) to see everything on a calendar, with mentor double-booking conflicts flagged automatically.</li>
             <li><b>Programs</b> — create and manage client programs, their mentors, and their session lists.</li>
+            <li><b>All Programs</b> (admins only) — every program for one month: sessions completed, pending and needing a check, SOW status, who owns it, and the monthly Excel.</li>
             <li><b>Mentor SOW</b> — generate and download a monthly billing statement per mentor/program, with any schedule drift since it was last downloaded called out automatically. Admins also have a <b>Provision</b> sub-tab for mentors billed separately from the regular SOW.</li>
           </ul>
           <p>
@@ -61,7 +64,7 @@ export default function Help() {
             <li><Code>Start</Code> / <Code>End</Code> — separate time columns, <b>or</b> a single <Code>Session Time</Code>/<Code>Time</Code> column with a range like <Code>10:00 AM - 11:00 AM</Code>.</li>
             <li><Code>Topic</Code> / <Code>Session Name</Code> / <Code>Course Module</Code> / <Code>Module</Code> — the session title (optional).</li>
             <li><Code>Duration</Code> / <Code>Hours</Code> / <Code>Session Duration</Code> — optional; accepts a plain number of hours or a duration like <Code>1h 30m</Code>. If left out, duration is calculated from start/end time.</li>
-            <li><Code>Mentor</Code> / <Code>Trainer</Code> / <Code>Faculty</Code> — one or more columns (e.g. <Code>Mentor 1</Code>, <Code>Mentor 2</Code>). A cell can list multiple mentors separated by a comma or slash — one session gets created per mentor.</li>
+            <li><Code>Mentor</Code> / <Code>Trainer</Code> / <Code>Faculty</Code> — one or more columns (e.g. <Code>Mentor 1</Code>, <Code>Mentor 2</Code>). A cell can list multiple mentors separated by a comma or slash — one session gets created per mentor. Leave the cell blank for a reserve slot, kick-off or a mentor still to be decided: it stays blank and isn't billed to anyone.</li>
           </ul>
           <p>
             After upload, the tool shows which sessions are clean and which conflict with an existing booking for
@@ -70,6 +73,20 @@ export default function Help() {
         </Section>
 
         <Section icon={FileSpreadsheet} title="Processing attendance" testid="help-attendance-format">
+          <p>
+            <b>Program</b> — required in every attendance section, and its schedule must already be uploaded. If it
+            isn't, the page links you to the program so you can add it first. This is what saves each session's
+            attendance to the program's records.
+          </p>
+          <p>
+            <b>Session</b> — chosen from the program&apos;s schedule, and picked for you when the Teams file&apos;s date matches one
+            session. If the dates differ, you&apos;re asked whether the session was held on another day (the schedule is then updated)
+            or the file&apos;s date is wrong. For something that was never scheduled, choose <b>Not on the schedule</b>.
+          </p>
+          <p>
+            <b>One result per session</b> — if attendance is already saved for a session, you tick <b>Replace</b> to save it again. The
+            old result and its columns in the tracker are replaced, not added a second time.
+          </p>
           <p><b>Existing tracker Excel</b> — the master tracker you already maintain per program. It needs three sheets, matched by name (case-insensitive, partial match — name them clearly to avoid the tool guessing wrong):</p>
           <ul className="list-disc space-y-1.5 pl-5">
             <li>A sheet with <Code>consolidated</Code> or <Code>report</Code> in its name — the per-session Attendance + Attentiveness columns.</li>
@@ -88,7 +105,8 @@ export default function Help() {
           <p><b>Teams attendance export</b> — the raw <Code>.csv</Code> or <Code>.xlsx</Code> file Teams generates. It needs a "Meeting Duration" line in the summary section, and a participants table with <Code>Name</Code> and a duration column (<Code>First Join</Code> / <Code>Last Leave</Code> / <Code>Attentiveness</Code> are used if present).</p>
           <p>
             <b>Attendance threshold</b> — a participant is marked <b>Present</b> if their in-meeting minutes ÷ session
-            minutes is at least the threshold you set (50% by default). Attentiveness is calculated separately as
+            minutes is at least the threshold. Each program keeps its own (50% unless changed); the slider changes one run only,
+            unless you choose to keep it for the program. Attentiveness is calculated separately as
             each participant's duration relative to whoever stayed longest.
           </p>
           <p>
@@ -105,7 +123,7 @@ export default function Help() {
           <p>
             <b>Single Session</b> tab processes one Teams export against one tracker at a time — the classic flow.{" "}
             <b>Consolidate Multiple Days</b> tab lets you upload a tracker once with several Teams exports together
-            (each gets its own auto-detected, editable date and session name); they're appended in chronological
+            (each is matched to its own session on the schedule); they're appended in chronological
             order regardless of upload order, and you get back one tracker with every day already in it — no more
             re-uploading the previous output as the next tracker.
           </p>
@@ -116,6 +134,18 @@ export default function Help() {
             program's schedule to fill in the session's Module Name and Faculty, and any date already captured in
             the Feedback sheet is skipped automatically — so re-running with an overlapping export never duplicates
             rows. A submission whose date has no matching session is reported as unmatched instead of guessed at.
+          </p>
+        </Section>
+
+        <Section icon={ClipboardCheck} title="What counts for the month" testid="help-month">
+          <ul className="list-disc space-y-1.5 pl-5">
+            <li><b>Completed</b> — the session&apos;s date has passed and its attendance is saved.</li>
+            <li><b>Pending</b> — on the schedule for the month, but attendance is missing or the session is still to come. Pending sessions are part of the total.</li>
+            <li><b>Needs checking</b> — kick-offs, reserve slots, introspects and other activity sessions, sessions without a mentor or module name, attendance that isn&apos;t on the schedule, and sessions marked as not needing attendance. An admin decides whether each one counts.</li>
+          </ul>
+          <p>
+            Two sessions on one day count as two only if their module names differ. Attendance is late 2 days after the
+            session. If a session doesn&apos;t need attendance, choose <b>Not needed</b> in My Workspace and give the reason.
           </p>
         </Section>
 
@@ -149,8 +179,8 @@ export default function Help() {
 
         <Section icon={ShieldCheck} title="Roles" testid="help-roles">
           <ul className="list-disc space-y-1.5 pl-5">
-            <li><b>Admin</b> — everything, plus user management, the audit log, data backups, and the Provision sub-tab under Mentor SOW.</li>
-            <li><b>Team member</b> — day-to-day use: programs, attendance, calendar, SOW.</li>
+            <li><b>Admin</b> — everything, for every program, plus All Programs, choosing who owns a program and who covers for them, user management, the audit log, data backups, and the Provision sub-tab under Mentor SOW.</li>
+            <li><b>Team member</b> — programs, attendance, SOW and dashboard for the programs they own or are covering. The calendar shows every program.</li>
             <li><b>Viewer</b> — read-only dashboard access for external stakeholders.</li>
           </ul>
         </Section>

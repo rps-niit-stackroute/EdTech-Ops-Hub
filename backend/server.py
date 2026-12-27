@@ -21,8 +21,10 @@ from attendance_processor import (
 from nuveda_parser import NuvedaFormatError
 from schedule_parser import parse_schedule
 from sow_export import build_sow_excel, build_provision_excel
+from monthly_export import build_monthly_excel
 import auth
 import audit as audit_mod
+import delivery_status as status
 import logic
 import backup as backup_mod
 
@@ -87,10 +89,59 @@ class ProgramIn(BaseModel):
     team_member: str
     mentors: List[str] = []
     status: str = "active"
+    # Share of a session someone has to attend to be marked present. None = leave as it is.
+    attendance_threshold: Optional[int] = None
+    # Accounts, unlike team_member, which is only a name. Read on create, from admins only;
+    # after that they change through PUT /programs/{id}/owner.
+    owner_id: Optional[str] = None
+    backup_id: Optional[str] = None
 
 
 class ProgramStatusIn(BaseModel):
     status: str
+
+
+class ProgramOwnerIn(BaseModel):
+    owner_id: Optional[str] = None
+    backup_id: Optional[str] = None
+
+
+class ProgramThresholdIn(BaseModel):
+    attendance_threshold: int
+
+
+class NotNeededIn(BaseModel):
+    ref: str  # delivery_status.session_ref: date + module
+    reason: str = ""
+    undo: bool = False
+
+
+class SessionKeyIn(BaseModel):
+    program_id: str
+    ref: str
+
+
+class DecisionsIn(BaseModel):
+    items: List[SessionKeyIn]
+    decision: Optional[str] = None  # "count" | "skip" | None (undo)
+
+
+class MentorReviewIn(BaseModel):
+    session_ids: List[str]
+    action: str  # "clear" | "keep"
+
+
+class NoteIn(BaseModel):
+    text: str
+    program_id: Optional[str] = None
+    due_date: Optional[str] = None
+
+
+class NoteUpdateIn(BaseModel):
+    text: Optional[str] = None
+    program_id: Optional[str] = None
+    due_date: Optional[str] = None
+    done: Optional[bool] = None
 
 
 class SessionIn(BaseModel):
@@ -164,6 +215,7 @@ class ProvisionChargeIn(BaseModel):
 # route just names the alias instead of repeating Depends(...) at each site.
 CurrentUser = Annotated[dict, Depends(auth.current_user_required)]
 AdminUser = Annotated[dict, Depends(auth.require_role("admin"))]
+TeamUser = Annotated[dict, Depends(auth.require_role("admin", "team_member"))]
 
 # Common documented error responses, composed per-route to match whichever
 # HTTPExceptions that route can actually raise.
@@ -190,6 +242,7 @@ SESSION_NOT_FOUND = "Session not found"
 MENTOR_NOT_FOUND = "Mentor not found"
 XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 DATE_FMT_DDMMMYYYY = "%d %b %Y"
+DEFAULT_THRESHOLD = 50
 
 
 # --------------------------- Helpers ---------------------------
@@ -306,150 +359,175 @@ async def compute_clashes():
 
 
 # --------------------------- Dashboard ---------------------------
-def _week_session_stats(sessions, today):
-    """(sessions_this_week, mentor names, per-mentor session counts, hours this month)."""
-    start_week = today - timedelta(days=today.weekday())
-    end_week = start_week + timedelta(days=6)
-    sessions_this_week = 0
-    mentors = set()
-    mentor_counts = {}
-    hours_this_month = 0.0
-    for s in sessions:
-        mname = (s.get("mentor_name") or "").strip()
-        if mname:
-            mentors.add(mname)
-            mentor_counts[mname] = mentor_counts.get(mname, 0) + 1
-        try:
-            d = datetime.strptime(s["date"], "%Y-%m-%d").date()
-        except Exception:
-            continue
-        if start_week <= d <= end_week:
-            sessions_this_week += 1
-        if d.year == today.year and d.month == today.month:
-            hours_this_month += session_hours(s)
-    return sessions_this_week, mentors, mentor_counts, hours_this_month, start_week
+DASHBOARD_MONTHS_BACK = 12  # the dashboard moves between months; further back is All Programs' job
 
 
-async def _program_health_summary(sessions):
-    """(per-program summary rows, health color distribution, average health score)."""
-    summary = []
-    async for p in programs_col.find({"status": {"$ne": "completed"}}, {"_id": 0}).sort("created_at", -1):
-        sess = [s for s in sessions if s["program_id"] == p["id"]]
-        summary.append({
-            "id": p["id"], "name": p["name"], "client": p["client"],
-            "project_code": p["project_code"], "team_member": p["team_member"],
-            "session_count": len(sess),
-            "health": await logic.compute_health(p["id"], sess),
-        })
-    health_distribution = {"green": 0, "amber": 0, "red": 0}
-    for p in summary:
-        health_distribution[p["health"]["color"]] = health_distribution.get(p["health"]["color"], 0) + 1
-    avg_health_score = round(sum(p["health"]["score"] for p in summary) / len(summary), 1) if summary else 0.0
-    return summary, health_distribution, avg_health_score
+def _attendance_pct(assessed):
+    """Everyone present out of everyone enrolled, over the sessions with attendance saved."""
+    saved = [a["record"] for a in assessed if a["record"] is not None and a["record"].get("enrolled")]
+    enrolled = sum(r["enrolled"] for r in saved)
+    return round(100 * sum(r.get("present", 0) for r in saved) / enrolled) if enrolled else None
 
 
-def _sessions_trend(sessions, start_week):
-    """Sessions per week for the trailing 8 weeks (including this one)."""
-    trend = []
-    for i in range(7, -1, -1):
-        ws = start_week - timedelta(days=7 * i)
-        we = ws + timedelta(days=6)
-        count = 0
-        for s in sessions:
-            try:
-                d = datetime.strptime(s["date"], "%Y-%m-%d").date()
-            except Exception:
-                continue
-            if ws <= d <= we:
-                count += 1
-        trend.append({"label": ws.strftime("%d %b"), "sessions": count})
-    return trend
+async def _assessed_by_program(program_ids, today):
+    """{program id: its sessions, classified the way All Programs does}"""
+    _, linked = await _linked_sessions(program_ids)
+    out = {pid: [] for pid in program_ids}
+    for o in linked:
+        if o["program_id"] in out:
+            out[o["program_id"]].append(status.assess(o, today))
+    return out
 
 
-async def _recent_attendance_averages():
-    recent_attendance = []
-    async for r in logic.attendance_records_col.find({}, {"_id": 0}).sort("created_at", -1).limit(30):
-        recent_attendance.append(r)
-    if not recent_attendance:
-        return 0, 0
-    avg_attendance_pct = round(sum(r["attendance_pct"] for r in recent_attendance) / len(recent_attendance))
-    avg_attentiveness_pct = round(sum(r["attentiveness_pct"] for r in recent_attendance) / len(recent_attendance))
-    return avg_attendance_pct, avg_attentiveness_pct
+def _progress(assessed, today):
+    """How far along one program is, over its whole schedule. Counts are month_counts', so
+    they agree with All Programs: whatever still needs checking isn't in them."""
+    counts = status.month_counts(assessed)
+    ahead = [a for a in assessed if a["bucket"] == "pending" and a["date"] >= today.isoformat()]
+    upcoming = ahead[0] if ahead else None
+    return {
+        "total": counts["total"], "completed": counts["completed"], "missing": counts["missing"],
+        "attendance_pct": _attendance_pct(assessed),
+        "next": upcoming and {"date": upcoming["date"], "start_time": upcoming["start_time"]},
+    }
+
+
+def _dashboard_session(a, hours, detail):
+    return {
+        "program_id": a["program_id"], "ref": a["ref"], "date": a["date"],
+        "start_time": a["start_time"], "end_time": a["end_time"], "mentors": a["mentors"],
+        "module": a["module"] if detail and not status.is_unnamed(a["module"]) else "",
+        "reserve": status.is_reserve(a["module"]), "extra": a["extra"],
+        "hours": max((hours.get(i, 0) for i in a["session_ids"]), default=0),
+        "bucket": a["bucket"], "state": a["state"],
+        "present": (a["record"] or {}).get("present", 0), "enrolled": (a["record"] or {}).get("enrolled", 0),
+    }
 
 
 @api.get("/dashboard")
 async def dashboard(user: CurrentUser):
-    total_programs = await programs_col.count_documents({"status": {"$ne": "completed"}})
-    sessions = await clean_sessions()
+    """Every session this user may see, already classified, so the page can switch month,
+    client or program without asking again. Same rules as All Programs."""
+    visible = await _visible_program_ids(user)
+    detail = user["role"] != "viewer"  # viewers get the figures, not what each session was about
     today = date.today()
-    sessions_this_week, mentors, mentor_counts, hours_this_month, start_week = _week_session_stats(sessions, today)
-    clashes = await compute_clashes()
+    names = await _user_names()
+    pmap = {pid: p for pid, p in (await programs_map()).items() if visible is None or pid in visible}
+    by_program = await _assessed_by_program(list(pmap), today)
+    sessions = await clean_sessions({"program_id": {"$in": list(pmap)}})
+    hours = {s["id"]: session_hours(s) for s in sessions}
 
-    summary, health_distribution, avg_health_score = await _program_health_summary(sessions)
-    sessions_trend = _sessions_trend(sessions, start_week)
+    y, m = divmod(today.year * 12 + today.month - 1 - DASHBOARD_MONTHS_BACK, 12)
+    first = date(y, m + 1, 1).isoformat()
+    recent = sorted((a for group in by_program.values() for a in group if a["date"] >= first),
+                    key=lambda a: (a["date"], a["start_time"], a["module"]))
 
-    # top mentors by total session count
-    mentor_workload = sorted(
-        ({"mentor": m, "sessions": c} for m, c in mentor_counts.items()),
-        key=lambda x: -x["sessions"],
-    )[:8]
-
-    avg_attendance_pct, avg_attentiveness_pct = await _recent_attendance_averages()
+    own = {s["id"]: s["program_id"] for s in sessions}
+    clashes = [{**({"mentor": c["mentor"], "program_a": c["program_a"], "program_b": c["program_b"],
+                    "time_a": c["time_a"], "time_b": c["time_b"]} if detail else {}),
+                "date": c["date"], "program_ids": [own.get(c["session_a"]), own.get(c["session_b"])]}
+               for c in await compute_clashes() if c["session_a"] in own or c["session_b"] in own]
 
     return {
-        "total_programs": total_programs,
-        "sessions_this_week": sessions_this_week,
-        "active_mentors": len(mentors),
-        "clashes_detected": len(clashes),
-        "total_sessions": len(sessions),
-        "programs": summary,
-        "health_distribution": health_distribution,
-        "avg_health_score": avg_health_score,
-        "sessions_trend": sessions_trend,
-        "mentor_workload": mentor_workload,
-        "hours_this_month": round(hours_this_month, 1),
-        "avg_attendance_pct": avg_attendance_pct,
-        "avg_attentiveness_pct": avg_attentiveness_pct,
+        "today": today.isoformat(), "first_date": first, "reminders_start": status.reminders_start().isoformat(),
+        "programs": [{"id": pid, "name": p["name"], "client": (p.get("client") or "").strip(),
+                      "status": p.get("status") or "active",
+                      "owner_name": names.get(_program_owner_id(p), "") or p.get("team_member", ""),
+                      **_progress(by_program[pid], today)}
+                     for pid, p in sorted(pmap.items(), key=lambda kv: (kv[1]["name"].lower(), kv[1].get("client") or ""))],
+        "sessions": [_dashboard_session(a, hours, detail) for a in recent],
+        "clashes": sorted(clashes, key=lambda c: c["date"]),
     }
 
 
 # --------------------------- Programs ---------------------------
+def _program_owner_id(program):
+    """The account a program belongs to: whoever an admin assigned, else whoever uploaded it."""
+    return program.get("owner_id") or program.get("created_by")
+
+
+def _is_program_member(user, program):
+    """Owns the program, or is covering for its owner."""
+    return user["id"] in (_program_owner_id(program), program.get("backup_id"))
+
+
+def _can_see_program(user, program):
+    return user["role"] != "team_member" or _is_program_member(user, program)
+
+
 def _assert_program_access(user, program):
     """The programs list already hides other people's programs from a team_member —
     but hiding something from a list view isn't access control if the same record
     is still fully readable/editable by ID. Enforce the same restriction here."""
-    if user["role"] == "team_member" and program.get("created_by") != user["id"]:
+    if not _can_see_program(user, program):
         raise HTTPException(403, "You don't have access to this program")
 
 
-async def serialize_program(p, with_health=True):
+async def _visible_program_ids(user):
+    """The programs whose figures this user may see, or None for all of them. The calendar
+    is the one place that shows everybody everything."""
+    if user["role"] != "team_member":
+        return None
+    return {p["id"] for p in (await programs_map()).values() if _is_program_member(user, p)}
+
+
+async def _user_names():
+    return {u["id"]: u.get("name") or u.get("username") or "" for u in await auth.list_users()}
+
+
+async def _check_owner_accounts(*ids):
+    for uid in ids:
+        if not uid:
+            continue
+        u = await auth.get_user_by_id(uid)
+        if not u or u["role"] not in ("admin", "team_member"):
+            raise HTTPException(400, "Choose a team member or administrator account")
+
+
+def _check_threshold(value):
+    if not 0 <= value <= 100:
+        raise HTTPException(400, "The attendance cut-off has to be between 0 and 100")
+    return value
+
+
+def _program_threshold(p):
+    value = p.get("attendance_threshold")
+    return DEFAULT_THRESHOLD if value is None else value
+
+
+async def serialize_program(p, names=None):
+    names = await _user_names() if names is None else names
     sess = await clean_sessions({"program_id": p["id"]})
     sess_mentors = {s["mentor_name"].strip() for s in sess if s.get("mentor_name")}
     mentors = list(dict.fromkeys(list(p.get("mentors", [])) + sorted(sess_mentors)))
-    out = {**p, "session_count": len(sess), "mentors": mentors,
-           "variance": logic.variance_summary(sess)}
-    if with_health:
-        out["health"] = await logic.compute_health(p["id"], sess)
-    return out
+    return {**p, "session_count": len(sess), "mentors": mentors,
+            "variance": logic.variance_summary(sess),
+            "attendance_threshold": _program_threshold(p),
+            "owner_id": _program_owner_id(p), "owner_name": names.get(_program_owner_id(p), ""),
+            "backup_id": p.get("backup_id"), "backup_name": names.get(p.get("backup_id"), "")}
 
 
 @api.get("/programs")
 async def list_programs(request: Request):
     user = await auth.current_user_required(request)
-    out = []
-    async for p in programs_col.find({}, {"_id": 0}).sort("created_at", -1):
-        # team_member sees only programs they created (when logged in)
-        if user and user["role"] == "team_member" and p.get("created_by") != user["id"]:
-            continue
-        out.append(await serialize_program(p))
-    return out
+    names = await _user_names()
+    programs = [p async for p in programs_col.find({}, {"_id": 0}).sort("created_at", -1) if _can_see_program(user, p)]
+    today = date.today()
+    assessed = await _assessed_by_program([p["id"] for p in programs], today)
+    return [{**await serialize_program(p, names=names), "progress": _progress(assessed[p["id"]], today)} for p in programs]
 
 
 @api.post("/programs")
 async def create_program(body: ProgramIn, request: Request):
     user = await auth.current_user_required(request)
-    doc = {"id": new_id(), "created_at": now_iso(), "created_by": user["id"] if user else None,
-           **body.model_dump()}
+    fields = body.model_dump()
+    if user["role"] != "admin":  # only admins hand programs to other people
+        fields["owner_id"] = fields["backup_id"] = None
+    await _check_owner_accounts(fields["owner_id"], fields["backup_id"])
+    fields["owner_id"] = fields["owner_id"] or user["id"]
+    fields["attendance_threshold"] = _check_threshold(
+        DEFAULT_THRESHOLD if body.attendance_threshold is None else body.attendance_threshold)
+    doc = {"id": new_id(), "created_at": now_iso(), "created_by": user["id"], **fields}
     await programs_col.insert_one(doc)
     await audit_mod.log_action(user, "Program created", f"{body.name} ({body.project_code})")
     return await serialize_program({k: v for k, v in doc.items() if k != "_id"})
@@ -469,15 +547,6 @@ async def get_program(program_id: str, user: CurrentUser):
     return {**base, "sessions": [with_variance(s) for s in sess]}
 
 
-@api.get("/programs/{program_id}/health", responses=_R403_404)
-async def program_health(program_id: str, user: CurrentUser):
-    p = await programs_col.find_one({"id": program_id}, {"_id": 0})
-    if not p:
-        raise HTTPException(404, PROGRAM_NOT_FOUND)
-    _assert_program_access(user, p)
-    return await logic.compute_health(program_id)
-
-
 @api.put("/programs/{program_id}", responses=_R403_404)
 async def update_program(program_id: str, body: ProgramIn, request: Request):
     user = await auth.current_user_required(request)
@@ -485,7 +554,12 @@ async def update_program(program_id: str, body: ProgramIn, request: Request):
     if not existing:
         raise HTTPException(404, PROGRAM_NOT_FOUND)
     _assert_program_access(user, existing)
-    r = await programs_col.update_one({"id": program_id}, {"$set": body.model_dump()})
+    fields = body.model_dump(exclude={"owner_id", "backup_id"})
+    if fields["attendance_threshold"] is None:
+        del fields["attendance_threshold"]
+    else:
+        _check_threshold(fields["attendance_threshold"])
+    r = await programs_col.update_one({"id": program_id}, {"$set": fields})
     if r.matched_count == 0:
         raise HTTPException(404, PROGRAM_NOT_FOUND)
     p = await programs_col.find_one({"id": program_id}, {"_id": 0})
@@ -522,6 +596,71 @@ async def update_program_status(program_id: str, body: ProgramStatusIn, request:
     return {"ok": True}
 
 
+@api.put("/programs/{program_id}/owner", responses=_R400_404)
+async def set_program_owner(program_id: str, body: ProgramOwnerIn, user: AdminUser):
+    """Whose workspace the program is in, and who is covering for them. The name shown as
+    Team Member / Owner follows, so the calendar's team filter keeps matching."""
+    p = await programs_col.find_one({"id": program_id}, {"_id": 0})
+    if not p:
+        raise HTTPException(404, PROGRAM_NOT_FOUND)
+    if not body.owner_id:
+        raise HTTPException(400, "Choose who the program belongs to")
+    if body.backup_id == body.owner_id:
+        raise HTTPException(400, "The owner can't cover for themselves. Choose someone else, or nobody.")
+    await _check_owner_accounts(body.owner_id, body.backup_id)
+    names = await _user_names()
+    fields = {"owner_id": body.owner_id, "backup_id": body.backup_id or None}
+    if body.owner_id != _program_owner_id(p):
+        fields["team_member"] = names[body.owner_id]
+    await programs_col.update_one({"id": program_id}, {"$set": fields})
+    await audit_mod.log_action(
+        user, "Program owner changed",
+        f"{p.get('name')}: owner={names[body.owner_id]}, covering={names.get(body.backup_id, 'nobody')}")
+    return await serialize_program({**p, **fields}, names=names)
+
+
+@api.put("/programs/{program_id}/threshold", responses=_R400_403_404)
+async def set_program_threshold(program_id: str, body: ProgramThresholdIn, user: TeamUser):
+    p = await programs_col.find_one({"id": program_id}, {"_id": 0})
+    if not p:
+        raise HTTPException(404, PROGRAM_NOT_FOUND)
+    _assert_program_access(user, p)
+    await programs_col.update_one(
+        {"id": program_id}, {"$set": {"attendance_threshold": _check_threshold(body.attendance_threshold)}})
+    await audit_mod.log_action(user, "Attendance cut-off changed",
+                               f"{p.get('name')}: {_program_threshold(p)}% to {body.attendance_threshold}%")
+    return {"attendance_threshold": body.attendance_threshold}
+
+
+def _mentor_for_row(row, program):
+    """A blank mentor in the schedule stays blank: it's a reserve slot, a kick-off or a
+    session nobody has been assigned to yet, and filling in the program's first mentor billed
+    them for it. Only a schedule with no mentor column at all takes the program's mentor, and
+    only when there is exactly one, so there is nothing to guess."""
+    if row["mentor_name"]:
+        return row["mentor_name"]
+    mentors = program.get("mentors") or []
+    if not row.get("mentor_listed", True) and len(mentors) == 1 and not status.activity_label(row["topic"]):
+        return mentors[0]
+    return ""
+
+
+async def _sort_schedule_rows(parsed, program):
+    """Splits parsed schedule rows into those that can go in and those whose mentor is busy."""
+    clean, conflicts = [], []
+    for s in parsed:
+        mentor = _mentor_for_row(s, program)
+        row = {"date": s["date"], "planned_date": s.get("planned_date"),
+               "start_time": s["start_time"], "end_time": s["end_time"],
+               "duration": s.get("duration"), "topic": s["topic"], "mentor_name": mentor}
+        avail = await logic.check_availability(mentor, s["date"], s["start_time"], s["end_time"])
+        if avail["available"]:
+            clean.append(row)
+        else:
+            conflicts.append({"session": row, "conflicts": avail["conflicts"]})
+    return clean, conflicts
+
+
 @api.post("/programs/{program_id}/schedule", responses=_R400_403_404)
 async def upload_schedule(program_id: str, request: Request, file: Annotated[UploadFile, File(...)]):
     """Parse schedule, check mentor availability, and RETURN clean vs conflicting rows
@@ -537,17 +676,7 @@ async def upload_schedule(program_id: str, request: Request, file: Annotated[Upl
     except Exception as e:
         raise HTTPException(400, f"Could not parse schedule: {e}")
 
-    clean, conflicts = [], []
-    for s in parsed:
-        mentor = s["mentor_name"] or (p.get("mentors") or [""])[0]
-        row = {"date": s["date"], "planned_date": s.get("planned_date"),
-               "start_time": s["start_time"], "end_time": s["end_time"],
-               "duration": s.get("duration"), "topic": s["topic"], "mentor_name": mentor}
-        avail = await logic.check_availability(mentor, s["date"], s["start_time"], s["end_time"])
-        if avail["available"]:
-            clean.append(row)
-        else:
-            conflicts.append({"session": row, "conflicts": avail["conflicts"]})
+    clean, conflicts = await _sort_schedule_rows(parsed, p)
     await audit_mod.log_action(user, "Schedule Excel uploaded",
                                f"file={file.filename}, program={p.get('name')}, "
                                f"clean={len(clean)}, conflicts={len(conflicts)}")
@@ -587,17 +716,7 @@ async def replace_schedule(program_id: str, request: Request, file: Annotated[Up
     if existing:
         await sessions_col.delete_many({"program_id": program_id})
 
-    clean, conflicts = [], []
-    for s in parsed:
-        mentor = s["mentor_name"] or (p.get("mentors") or [""])[0]
-        row = {"date": s["date"], "planned_date": s.get("planned_date"),
-               "start_time": s["start_time"], "end_time": s["end_time"],
-               "duration": s.get("duration"), "topic": s["topic"], "mentor_name": mentor}
-        avail = await logic.check_availability(mentor, s["date"], s["start_time"], s["end_time"])
-        if avail["available"]:
-            clean.append(row)
-        else:
-            conflicts.append({"session": row, "conflicts": avail["conflicts"]})
+    clean, conflicts = await _sort_schedule_rows(parsed, p)
     await audit_mod.log_action(
         user, "Schedule Excel re-uploaded (replaced existing sessions)",
         f"file={file.filename}, program={p.get('name')}, "
@@ -615,7 +734,7 @@ async def bulk_sessions(program_id: str, request: Request, payload: Annotated[di
     _assert_program_access(user, p)
     inserted, skipped = 0, []
     for s in payload.get("sessions", []):
-        mentor = s.get("mentor_name") or (p.get("mentors") or [""])[0]
+        mentor = (s.get("mentor_name") or "").strip()
         avail = await logic.check_availability(mentor, s["date"], s["start_time"], s["end_time"])
         if not avail["available"]:
             skipped.append({"session": s, "conflicts": avail["conflicts"]})
@@ -623,7 +742,7 @@ async def bulk_sessions(program_id: str, request: Request, payload: Annotated[di
         doc = {"id": new_id(), "program_id": program_id,
                "date": s["date"], "start_time": s["start_time"],
                "end_time": s["end_time"], "topic": s.get("topic", ""),
-               "mentor_name": mentor}
+               "mentor_name": mentor, "mentor_confirmed": True}
         if s.get("duration") is not None:
             doc["duration"] = s.get("duration")
         planned = clean_planned_date(s.get("planned_date"))
@@ -658,7 +777,7 @@ async def create_session(body: SessionIn, request: Request):
     avail = await logic.check_availability(body.mentor_name, body.date, body.start_time, body.end_time)
     if not avail["available"]:
         raise HTTPException(409, conflict_message(body.mentor_name, avail["conflicts"][0]))
-    doc = {"id": new_id(), **body.model_dump()}
+    doc = {"id": new_id(), **body.model_dump(), "mentor_confirmed": True}
     doc["planned_date"] = clean_planned_date(body.planned_date)
     if doc["planned_date"] is None:
         doc.pop("planned_date")
@@ -690,7 +809,11 @@ async def update_session(session_id: str, body: SessionUpdate, request: Request)
     if not avail["available"]:
         raise HTTPException(409, conflict_message(merged["mentor_name"], avail["conflicts"][0]))
     rescheduled = any(existing.get(f) != merged.get(f) for f in _SCHEDULE_FIELDS)
+    if "mentor_name" in upd:
+        upd["mentor_confirmed"] = True
     await sessions_col.update_one({"id": session_id}, {"$set": upd})
+    await logic.follow_session(existing.get("program_id"), existing.get("date"), existing.get("topic"),
+                               merged.get("date"), merged.get("topic"))
     s = await sessions_col.find_one({"id": session_id}, {"_id": 0})
     if rescheduled:
         p = await programs_col.find_one({"id": existing.get("program_id")}, {"_id": 0})
@@ -833,7 +956,9 @@ async def get_clashes(user: CurrentUser):
 
 @api.get("/schedule-changes/recent")
 async def schedule_changes_recent(user: CurrentUser):
-    return {"changes": await logic.recent_schedule_changes(days=7)}
+    visible = await _visible_program_ids(user)
+    changes = await logic.recent_schedule_changes(days=7)
+    return {"changes": [c for c in changes if visible is None or c["program_id"] in visible]}
 
 
 @api.get("/meta")
@@ -842,6 +967,7 @@ async def meta(user: CurrentUser):
     sessions = await clean_sessions()
     mentors = set()
     team_members = set()
+    scheduled = {s["program_id"] for s in sessions}
     for p in pmap.values():
         mentors.update(p.get("mentors", []))
         if p.get("team_member"):
@@ -855,8 +981,14 @@ async def meta(user: CurrentUser):
     return {
         "mentors": sorted(m for m in mentors if m),
         "team_members": sorted(t for t in team_members if t),
-        "programs": [{"id": p["id"], "name": p["name"]} for p in
-                     sorted(pmap.values(), key=lambda x: x["name"])],
+        # has_schedule: attendance can only be recorded for a program whose schedule
+        # is in the tool, so its program pickers need to say which ones aren't ready.
+        # mine: whether this user can work on it. The calendar needs every program; the
+        # attendance and SOW pickers only offer these.
+        "programs": [{"id": p["id"], "name": p["name"], "client": (p.get("client") or "").strip(),
+                      "has_schedule": p["id"] in scheduled,
+                      "mine": _can_see_program(user, p), "attendance_threshold": _program_threshold(p)}
+                     for p in sorted(pmap.values(), key=lambda x: (x["name"], x.get("client") or ""))],
     }
 
 
@@ -1016,7 +1148,9 @@ def _sow_session_excluded(s, mnum, year, mentor_filter, program_filter, include_
         return True
     if year and d.year != int(year):
         return True
-    mname = s.get("mentor_name", "")
+    mname = (s.get("mentor_name") or "").strip()
+    if not mname:  # nobody to bill for it: a reserve slot, or a mentor still to be assigned
+        return True
     if include_names is not None and mname not in include_names:
         return True
     if exclude_names is not None and mname in exclude_names:
@@ -1075,12 +1209,13 @@ def _finalize_billing_row(row):
     row["project_manager"] = "Santosh"
 
 
-async def build_sow_data(month, year, mentors, programs):
+async def build_sow_data(month, year, mentors, programs, visible=None):
+    """visible: the program ids this user may bill for (None = all)."""
     mnum = _month_to_int(month)
     mentor_filter = [m for m in (mentors or "").split(",") if m] if mentors else None
     program_filter = [p for p in (programs or "").split(",") if p] if programs else None
     pmap = await programs_map()
-    sessions = await clean_sessions()
+    sessions = [s for s in await clean_sessions() if visible is None or s.get("program_id") in visible]
     month_label = f"{MONTH_NAMES[mnum-1]} {year}" if mnum else str(year)
     # Provision mentors are billed separately (see build_provision_data) — keep
     # them out of the regular SOW so nobody gets billed for the same hours twice.
@@ -1113,8 +1248,18 @@ async def build_sow_data(month, year, mentors, programs):
 @api.get("/sow")
 async def sow(request: Request, month: str, year: int, mentors: str = "", programs: str = ""):
     user = await auth.current_user_required(request)
-    grouped, grand, month_label = await build_sow_data(month, year, mentors, programs)
-    changes = await logic.diff_sow_changes(month_label, year, grouped)
+    visible = await _visible_program_ids(user)
+    grouped, grand, month_label = await build_sow_data(month, year, mentors, programs, visible)
+    want_mentors = {m for m in mentors.split(",") if m}
+    want_programs = {p for p in programs.split(",") if p}
+
+    def in_scope(program_id, mentor=None):
+        return ((visible is None or program_id in visible)
+                and (not want_programs or program_id in want_programs)
+                and (mentor is None or not want_mentors or mentor in want_mentors))
+
+    changes = await logic.diff_sow_changes(month_label, year, grouped, in_scope)
+    no_mentor = await _sessions_without_mentor(_month_to_int(month), year, in_scope)
     await logic.sow_records_col.insert_one({
         "id": new_id(), "month": month_label, "mentors": mentors, "programs": programs,
         "total_sessions": grand["sessions"], "total_hours": grand["hours"],
@@ -1123,18 +1268,34 @@ async def sow(request: Request, month: str, year: int, mentors: str = "", progra
     })
     await audit_mod.log_action(user, "SOW generated",
                                f"{month_label}; mentors=[{mentors}]; programs=[{programs}]")
-    return {"grouped": grouped, "grand_total": grand, "month_label": month_label, "changes": changes}
+    return {"grouped": grouped, "grand_total": grand, "month_label": month_label, "changes": changes,
+            "no_mentor": no_mentor}
+
+
+async def _sessions_without_mentor(mnum, year, in_scope):
+    """Modules this month that the SOW leaves out because no mentor is on the schedule.
+    Reserve slots, kick-offs and the like are expected not to have one, so they aren't listed."""
+    if not mnum:
+        return []
+    pmap = await programs_map()
+    return [{"program_id": o["program_id"], "program_name": pmap.get(o["program_id"], {}).get("name", "Unknown"),
+             "date": o["date"], "module": o["module"]}
+            for o in status.occurrences(await clean_sessions())
+            if status.in_month(o, mnum, int(year)) and not o["mentors"]
+            and not status.activity_label(o["module"]) and in_scope(o["program_id"])]
 
 
 @api.get("/sow/download")
 async def sow_download(request: Request, month: str, year: int, mentors: str = "", programs: str = ""):
     user = await auth.current_user_required(request)
-    grouped, grand, month_label = await build_sow_data(month, year, mentors, programs)
+    grouped, grand, month_label = await build_sow_data(
+        month, year, mentors, programs, await _visible_program_ids(user))
     data = build_sow_excel(grouped, month_label)
     fname = f"SOW_{month_label.replace(' ', '_')}.xlsx"
     generated_by = user.get("name") if user else "Unknown"
     await logic.record_sow_snapshot(month_label, year, grouped, generated_by)
-    await logic.record_sow_history(month, month_label, year, mentors, programs, grand, fname, generated_by)
+    await logic.record_sow_history(month, month_label, year, mentors, programs, grand, fname, generated_by,
+                                   user["id"])
     await audit_mod.log_action(user, "SOW downloaded",
                                f"{month_label}; mentors=[{mentors}]; programs=[{programs}]")
     return StreamingResponse(
@@ -1154,13 +1315,15 @@ async def sow_download_with_previous(
     programs: str = "",
 ):
     user = await auth.current_user_required(request)
-    grouped, grand, month_label = await build_sow_data(month, year, mentors, programs)
+    grouped, grand, month_label = await build_sow_data(
+        month, year, mentors, programs, await _visible_program_ids(user))
     prev_bytes = await previous_sow.read() if previous_sow else None
     data = build_sow_excel(grouped, month_label, previous_sow_bytes=prev_bytes)
     fname = f"SOW_{month_label.replace(' ', '_')}.xlsx"
     generated_by = user.get("name") if user else "Unknown"
     await logic.record_sow_snapshot(month_label, year, grouped, generated_by)
-    await logic.record_sow_history(month, month_label, year, mentors, programs, grand, fname, generated_by)
+    await logic.record_sow_history(month, month_label, year, mentors, programs, grand, fname, generated_by,
+                                   user["id"])
     await audit_mod.log_action(user, "SOW downloaded",
                                f"{month_label}; mentors=[{mentors}]; programs=[{programs}]; previous_sow={previous_sow.filename if previous_sow else 'none'}")
     return StreamingResponse(
@@ -1172,7 +1335,7 @@ async def sow_download_with_previous(
 
 @api.get("/sow/history")
 async def sow_history(user: CurrentUser):
-    return {"history": await logic.list_sow_history()}
+    return {"history": await logic.list_sow_history(user=user if user["role"] == "team_member" else None)}
 
 
 # --------------------------- Provision (admin only) ---------------------------
@@ -1284,49 +1447,204 @@ async def remove_provision_charge_ep(charge_id: str, user: AdminUser):
 
 
 # --------------------------- Attendance ---------------------------
-@api.post("/attendance/update", responses=_R400)
-async def attendance_update(
-    request: Request,
-    tracker: Annotated[UploadFile, File()],
-    teams: Annotated[UploadFile, File()],
-    session_name: Annotated[str, Form()],
-    session_date: Annotated[str, Form()],
-    threshold: Annotated[int, Form()] = 50,
-    program_id: Annotated[str, Form()] = "",
-):
-    user = await auth.current_user_required(request)
-    tracker_bytes = await tracker.read()
-    teams_bytes = await teams.read()
-    scheduled_minutes = await _scheduled_minutes_for(program_id, session_date)
-    try:
-        out_bytes, out_name, info = process_attendance(
-            tracker_bytes, tracker.filename, teams_bytes, teams.filename,
-            session_name, session_date, threshold, scheduled_minutes,
-        )
-    except Exception as e:
-        logger.exception("attendance processing failed")
-        raise HTTPException(400, f"Processing failed: {e}")
+# What the pickers send instead of a schedule ref for a session that isn't on the schedule.
+NOT_ON_SCHEDULE = "extra"
 
-    # Auto-save attendance summary to feed the program Health Score
-    if program_id:
-        await logic.save_attendance_record(
-            program_id, session_name, session_date, info,
-            info.get("avg_attendance_pct", 0.0), info.get("avg_attentiveness_pct", 0.0),
-            tracker.filename)
 
-    await audit_mod.log_action(user, "Attendance processed",
-                               f"session={session_name}, date={session_date}, file={tracker.filename}")
+async def _require_scheduled_program(program_id, user):
+    """Every attendance run belongs to a program whose schedule is already in the tool;
+    otherwise nothing links that day's attendance to a session and it never reaches the
+    program's records. The form fields stay optional in the signatures so a missing one
+    gets this plain message rather than FastAPI's 422, whose detail is a list."""
+    if not program_id:
+        raise HTTPException(400, "Select a program first. Attendance is saved against its schedule.")
+    p = await programs_col.find_one({"id": program_id}, {"_id": 0})
+    if not p:
+        raise HTTPException(404, PROGRAM_NOT_FOUND)
+    _assert_program_access(user, p)
+    if not await sessions_col.find_one({"program_id": program_id, "status": {"$ne": "cancelled"}}, {"_id": 1}):
+        raise HTTPException(400, f"{p.get('name')} has no schedule yet. "
+                                 "Upload its schedule in Programs, then process attendance.")
+    return p
 
-    info_header = quote(json.dumps(info))
+
+async def _linked_sessions(program_ids=None):
+    """Every session on the schedule with its attendance record and any decision attached,
+    plus attendance that isn't on the schedule. program_ids: None = all programs."""
+    query = {} if program_ids is None else {"program_id": {"$in": list(program_ids)}}
+    sessions = await clean_sessions(query)
+    records = [r async for r in logic.attendance_records_col.find(query, {"_id": 0})]
+    return sessions, status.link(status.occurrences(sessions), records, await logic.list_marks(program_ids))
+
+
+def _saved_summary(record):
+    if record is None:
+        return None
+    return {"present": record.get("present", 0), "enrolled": record.get("enrolled", 0),
+            "saved_by": record.get("saved_by") or "", "saved_at": status._saved_at(record)}
+
+
+def _fmt_day(iso):
+    return datetime.strptime(iso, "%Y-%m-%d").strftime(DATE_FMT_DDMMMYYYY)
+
+
+@api.get("/programs/{program_id}/attendance-sessions", responses=_R403_404)
+async def attendance_sessions(program_id: str, user: TeamUser):
+    """The program's sessions for the attendance pickers, with what is already saved."""
+    p = await programs_col.find_one({"id": program_id}, {"_id": 0})
+    if not p:
+        raise HTTPException(404, PROGRAM_NOT_FOUND)
+    _assert_program_access(user, p)
+    today = date.today()
+    _, linked = await _linked_sessions([program_id])
+    out = []
+    for o in linked:
+        a = status.assess(o, today)
+        out.append({
+            "ref": a["ref"], "date": a["date"], "module": "" if status.is_unnamed(a["module"]) else a["module"],
+            "start_time": a["start_time"], "end_time": a["end_time"], "extra": a["extra"],
+            "state": a["state"], "reserve": status.is_reserve(a["module"]),
+            "saved": _saved_summary(a["record"]),
+        })
+    return {"attendance_threshold": _program_threshold(p), "today": today.isoformat(), "sessions": out}
+
+
+def _row(values, i):
+    return values[i] if i < len(values) else ""
+
+
+async def _match_to_schedule(program, wanted):
+    """Ties each session being processed to one on the schedule, before anything is written.
+    wanted: [{name, date, ref, replace}]. ref is the scheduled session the person picked,
+    NOT_ON_SCHEDULE, or "" when the caller didn't say (then the name and date decide).
+
+    Refuses, with a message to show as it is, when the pick is out of date, when two files are
+    for one session, or when attendance is already saved and nobody agreed to replace it."""
+    sessions, linked = await _linked_sessions([program["id"]])
+    by_id = {s["id"]: s for s in sessions}
+    on_schedule = {o["ref"]: o for o in linked if not o["extra"]}
+    everything = {o["ref"]: o for o in linked}
+    out, seen = [], set()
+    for w in wanted:
+        if status._iso(w["date"]) is None or len(w["date"]) != 10:
+            raise HTTPException(400, "Give every session a valid date")
+        name, ref = (w["name"] or "").strip(), w.get("ref") or ""
+        occ = None
+        if ref and ref != NOT_ON_SCHEDULE:
+            occ = on_schedule.get(ref)
+            if occ is None:
+                raise HTTPException(400, f"“{name or 'That session'}” has changed on the schedule since you "
+                                         "chose it. Choose the session again.")
+            if not status.is_unnamed(occ["module"]):
+                name = occ["module"]
+        if not name or status.is_unnamed(name):
+            raise HTTPException(400, "Give every session a module name")
+        final = status.session_ref(w["date"], name)
+        if occ is None:
+            occ = on_schedule.get(final)
+        elif final != occ["ref"] and final in on_schedule:
+            raise HTTPException(400, f"{name} is already on the schedule for {_fmt_day(w['date'])}. "
+                                     "Choose that session instead.")
+        if final in seen:
+            raise HTTPException(400, f"Two files are set to {name} on {_fmt_day(w['date'])}. "
+                                     "Only one can be saved for a session, so remove one of them.")
+        seen.add(final)
+
+        saved = (occ or {}).get("record") or (everything.get(final) or {}).get("record")
+        if saved is not None and not w.get("replace"):
+            raise HTTPException(409, f"Attendance for {name} on {_fmt_day(saved['date'])} is already saved "
+                                     f"({saved.get('present', 0)} of {saved.get('enrolled', 0)} present). "
+                                     "Tick “Replace” to save it again.")
+        if occ is not None:
+            minutes = session_hours(by_id[occ["session_ids"][0]]) * 60
+        elif ref == NOT_ON_SCHEDULE:
+            minutes = None
+        else:
+            minutes = await _scheduled_minutes_for(program["id"], w["date"])
+        out.append({"name": name, "date": w["date"], "occ": occ, "saved": saved, "minutes": minutes,
+                    "extra": occ is None and ref == NOT_ON_SCHEDULE})
+    return out
+
+
+async def _save_attendance(program, match, info, threshold, filename, user):
+    """Saves one processed session, first bringing the schedule in line with what the person
+    confirmed: the day it was really held, or the module name it was missing."""
+    occ, pid = match["occ"], program["id"]
+    if occ is not None and status.session_ref(match["date"], match["name"]) != occ["ref"]:
+        for sid in occ["session_ids"]:
+            before = await sessions_col.find_one({"id": sid}, {"_id": 0})
+            await sessions_col.update_one({"id": sid}, {"$set": {"date": match["date"], "topic": match["name"]}})
+            if before["date"] != match["date"]:
+                was = {f: before.get(f) for f in _SCHEDULE_FIELDS}
+                await logic.record_schedule_change(pid, program.get("name", "Unknown"), sid, match["name"],
+                                                   "rescheduled", was, {**was, "date": match["date"]},
+                                                   user.get("name"))
+        await logic.follow_session(pid, occ["date"], occ["module"], match["date"], match["name"])
+        if occ["date"] != match["date"]:
+            info["moved_from"] = occ["date"]
+            await audit_mod.log_action(user, "Session moved from attendance",
+                                       f"{program.get('name')}: {match['name']}, {occ['date']} to {match['date']}")
+    doc = await logic.save_attendance_record(
+        pid, match["name"], match["date"], info,
+        info.get("avg_attendance_pct", 0.0), info.get("avg_attentiveness_pct", 0.0), filename,
+        saved_by=user.get("name"), extra=match["extra"], threshold=threshold)
+    if match["saved"] is not None:
+        info["replaced_record"] = True
+        # The one being replaced may have been filed under another name or day.
+        if match["saved"]["id"] != doc["id"]:
+            await logic.attendance_records_col.delete_many({"id": match["saved"]["id"]})
+
+
+def _tracker_response(out_bytes, out_name, info):
+    """The updated tracker, with the results in a header. Everyone's Yes/No stays out of it:
+    it's already in the file, and headers have a size limit."""
+    slim = {k: v for k, v in info.items() if k != "learners"}
+    if "days" in slim:
+        slim["days"] = [{k: v for k, v in d.items() if k != "learners"} for d in slim["days"]]
     return StreamingResponse(
         io.BytesIO(out_bytes),
         media_type=XLSX_MEDIA_TYPE,
         headers={
             "Content-Disposition": f'attachment; filename="{out_name}"',
-            "X-Process-Info": info_header,
+            "X-Process-Info": quote(json.dumps(slim)),
             "X-Output-Filename": quote(out_name),
         },
     )
+
+
+@api.post("/attendance/update", responses=_R400_403_404_409)
+async def attendance_update(
+    request: Request,
+    tracker: Annotated[UploadFile, File()],
+    teams: Annotated[UploadFile, File()],
+    session_name: Annotated[str, Form()] = "",
+    session_date: Annotated[str, Form()] = "",
+    threshold: Annotated[Optional[int], Form()] = None,
+    program_id: Annotated[str, Form()] = "",
+    schedule_ref: Annotated[str, Form()] = "",
+    replace: Annotated[str, Form()] = "",
+):
+    """threshold: left out, the program's own cut-off is used."""
+    user = await auth.current_user_required(request)
+    p = await _require_scheduled_program(program_id, user)
+    threshold = _check_threshold(_program_threshold(p) if threshold is None else threshold)
+    [match] = await _match_to_schedule(p, [{"name": session_name, "date": session_date,
+                                            "ref": schedule_ref, "replace": replace == "1"}])
+    tracker_bytes = await tracker.read()
+    teams_bytes = await teams.read()
+    try:
+        out_bytes, out_name, info = process_attendance(
+            tracker_bytes, tracker.filename, teams_bytes, teams.filename,
+            match["name"], match["date"], threshold, match["minutes"],
+        )
+    except Exception as e:
+        logger.exception("attendance processing failed")
+        raise HTTPException(400, f"Processing failed: {e}")
+
+    await _save_attendance(p, match, info, threshold, tracker.filename, user)
+    await audit_mod.log_action(user, "Attendance processed",
+                               f"session={match['name']}, date={match['date']}, file={tracker.filename}")
+    return _tracker_response(out_bytes, out_name, info)
 
 
 async def _scheduled_minutes_for(program_id, date_str):
@@ -1362,15 +1680,17 @@ async def _sessions_by_date_for_program(program_id):
             for d, v in by_date.items()}
 
 
-@api.post("/attendance/update-batch", responses=_R400)
+@api.post("/attendance/update-batch", responses=_R400_403_404_409)
 async def attendance_update_batch(
     request: Request,
     tracker: Annotated[UploadFile, File()],
     teams_files: Annotated[List[UploadFile], File()],
     session_names: Annotated[List[str], Form()],
     session_dates: Annotated[List[str], Form()],
+    schedule_refs: Annotated[List[str], Form(default_factory=list)],
+    replaces: Annotated[List[str], Form(default_factory=list)],
     feedback: Annotated[UploadFile | None, File()] = None,
-    threshold: Annotated[int, Form()] = 50,
+    threshold: Annotated[Optional[int], Form()] = None,
     program_id: Annotated[str, Form()] = "",
 ):
     user = await auth.current_user_required(request)
@@ -1378,62 +1698,52 @@ async def attendance_update_batch(
         raise HTTPException(400, "Upload at least one Teams export")
     if not (len(teams_files) == len(session_names) == len(session_dates)):
         raise HTTPException(400, "Each Teams export needs a matching session name and date")
-    if feedback is not None and not program_id:
-        raise HTTPException(400, "Select a program so feedback can be matched against its schedule")
+    p = await _require_scheduled_program(program_id, user)
+    threshold = _check_threshold(_program_threshold(p) if threshold is None else threshold)
+    matches = await _match_to_schedule(p, [
+        {"name": n, "date": d, "ref": _row(schedule_refs, i), "replace": _row(replaces, i) == "1"}
+        for i, (n, d) in enumerate(zip(session_names, session_dates))])
 
     tracker_bytes = await tracker.read()
     sessions = []
-    for f, name, date in zip(teams_files, session_names, session_dates):
+    for f, m in zip(teams_files, matches):
         sessions.append({
-            "bytes": await f.read(), "filename": f.filename,
-            "session_name": name, "session_date_iso": date,
+            "bytes": await f.read(), "filename": f.filename, "session_name": m["name"],
+            "session_date_iso": m["date"], "scheduled_minutes": m["minutes"],
         })
 
     feedback_bytes = await feedback.read() if feedback is not None else None
     sessions_by_date = await _sessions_by_date_for_program(program_id) if feedback is not None else None
-    scheduled_minutes_by_date = None
-    if program_id:
-        scheduled_minutes_by_date = {
-            date: await _scheduled_minutes_for(program_id, date) for date in set(session_dates)
-        }
 
     try:
         out_bytes, out_name, summary = process_attendance_batch(
             tracker_bytes, tracker.filename, sessions, threshold,
             feedback_bytes=feedback_bytes,
             sessions_by_date=sessions_by_date,
-            scheduled_minutes_by_date=scheduled_minutes_by_date,
         )
     except Exception as e:
         logger.exception("batch attendance processing failed")
         raise HTTPException(400, f"Processing failed: {e}")
 
-    # Auto-save one attendance summary per consolidated day to feed the program Health Score
-    if program_id:
-        for day in summary["days"]:
-            await logic.save_attendance_record(
-                program_id, day["session_name"], day["session_date"], day,
-                day.get("avg_attendance_pct", 0.0), day.get("avg_attentiveness_pct", 0.0),
-                tracker.filename)
+    await _save_days(p, matches, summary, threshold, tracker.filename, user)
 
     audit_detail = f"sessions={len(sessions)}, file={tracker.filename}"
     if feedback is not None:
         audit_detail += f", feedback={feedback.filename}"
     await audit_mod.log_action(user, "Attendance batch processed", audit_detail)
-
-    info_header = quote(json.dumps(summary))
-    return StreamingResponse(
-        io.BytesIO(out_bytes),
-        media_type=XLSX_MEDIA_TYPE,
-        headers={
-            "Content-Disposition": f'attachment; filename="{out_name}"',
-            "X-Process-Info": info_header,
-            "X-Output-Filename": quote(out_name),
-        },
-    )
+    return _tracker_response(out_bytes, out_name, summary)
 
 
-@api.post("/attendance/feedback-only", responses=_R400)
+async def _save_days(program, matches, summary, threshold, filename, user):
+    """One record per processed day. The processor puts days in date order, so they are
+    paired up again by name and date rather than by position."""
+    by_ref = {status.session_ref(m["date"], m["name"]): m for m in matches}
+    for day in summary["days"]:
+        await _save_attendance(program, by_ref[status.session_ref(day["session_date"], day["session_name"])],
+                               day, threshold, filename, user)
+
+
+@api.post("/attendance/feedback-only", responses=_R400_403_404)
 async def attendance_feedback_only(
     request: Request,
     tracker: Annotated[UploadFile, File()],
@@ -1443,8 +1753,7 @@ async def attendance_feedback_only(
     """Consolidate a feedback-form export into a tracker's Feedback sheet without
     any Teams/attendance processing — for when there's only feedback to fold in."""
     user = await auth.current_user_required(request)
-    if not program_id:
-        raise HTTPException(400, "Select a program so feedback can be matched against its schedule")
+    await _require_scheduled_program(program_id, user)
 
     tracker_bytes = await tracker.read()
     feedback_bytes = await feedback.read()
@@ -1459,17 +1768,7 @@ async def attendance_feedback_only(
 
     await audit_mod.log_action(user, "Feedback consolidated",
                                f"file={tracker.filename}, feedback={feedback.filename}")
-
-    info_header = quote(json.dumps(summary))
-    return StreamingResponse(
-        io.BytesIO(out_bytes),
-        media_type=XLSX_MEDIA_TYPE,
-        headers={
-            "Content-Disposition": f'attachment; filename="{out_name}"',
-            "X-Process-Info": info_header,
-            "X-Output-Filename": quote(out_name),
-        },
-    )
+    return _tracker_response(out_bytes, out_name, summary)
 
 
 async def _schedule_topics_for(program_id):
@@ -1481,7 +1780,7 @@ async def _schedule_topics_for(program_id):
             if v.get("module_name")}
 
 
-@api.post("/attendance/nuveda/preview", responses=_R400)
+@api.post("/attendance/nuveda/preview", responses=_R400_403_404)
 async def attendance_nuveda_preview(
     request: Request,
     report: Annotated[UploadFile, File()],
@@ -1490,7 +1789,12 @@ async def attendance_nuveda_preview(
 ):
     """Lists the sessions in a Nuveda report and which of them the tracker already
     has, so the user picks what to add before anything is written."""
-    await auth.current_user_required(request)
+    user = await auth.current_user_required(request)
+    if program_id:
+        p = await programs_col.find_one({"id": program_id}, {"_id": 0})
+        if not p:
+            raise HTTPException(404, PROGRAM_NOT_FOUND)
+        _assert_program_access(user, p)
     report_bytes = await report.read()
     tracker_bytes = await tracker.read() if tracker is not None else None
     try:
@@ -1502,35 +1806,47 @@ async def attendance_nuveda_preview(
         raise HTTPException(400, f"Couldn't read the files: {e}")
 
 
-@api.post("/attendance/nuveda", responses=_R400)
+@api.post("/attendance/nuveda", responses=_R400_403_404_409)
 async def attendance_nuveda(
     request: Request,
     tracker: Annotated[UploadFile, File()],
     report: Annotated[UploadFile, File()],
     session_keys: Annotated[List[str], Form(default_factory=list)],
     session_names: Annotated[List[str], Form(default_factory=list)],
+    session_dates: Annotated[List[str], Form(default_factory=list)],
+    schedule_refs: Annotated[List[str], Form(default_factory=list)],
+    replaces: Annotated[List[str], Form(default_factory=list)],
     feedback: Annotated[UploadFile | None, File()] = None,
-    threshold: Annotated[int, Form()] = 50,
+    threshold: Annotated[Optional[int], Form()] = None,
     program_id: Annotated[str, Form()] = "",
 ):
     """Appends the chosen sessions of a Nuveda attendance report to the tracker in
-    the same Consolidated / Overall / Login format as the Teams flow."""
+    the same Consolidated / Overall / Login format as the Teams flow. session_dates:
+    the day each was really held, when that isn't the date in the report."""
     user = await auth.current_user_required(request)
     if session_names and len(session_names) != len(session_keys):
         raise HTTPException(400, "Each selected session needs a matching name")
-    if feedback is not None and not program_id:
-        raise HTTPException(400, "Select a program so feedback can be matched against its schedule")
+    p = await _require_scheduled_program(program_id, user)
+    threshold = _check_threshold(_program_threshold(p) if threshold is None else threshold)
 
     tracker_bytes = await tracker.read()
     report_bytes = await report.read()
+    # Session keys start with the report's own date: "2027-01-13T10:30".
+    dates = [_row(session_dates, i) or k[:10] for i, k in enumerate(session_keys)]
+    matches = None
+    if session_names:
+        matches = await _match_to_schedule(p, [
+            {"name": n, "date": d, "ref": _row(schedule_refs, i), "replace": _row(replaces, i) == "1"}
+            for i, (n, d) in enumerate(zip(session_names, dates))])
     feedback_bytes = await feedback.read() if feedback is not None else None
     sessions_by_date = await _sessions_by_date_for_program(program_id) if feedback is not None else None
     try:
         out_bytes, out_name, summary = process_nuveda(
             tracker_bytes, tracker.filename, report_bytes, threshold,
             selected_keys=session_keys or None,
-            names_by_key=dict(zip(session_keys, session_names)) if session_names else None,
+            names_by_key={k: m["name"] for k, m in zip(session_keys, matches)} if matches else None,
             feedback_bytes=feedback_bytes, sessions_by_date=sessions_by_date,
+            dates_by_key=dict(zip(session_keys, dates)),
         )
     except (NuvedaFormatError, ValueError) as e:
         raise HTTPException(400, str(e))
@@ -1538,27 +1854,16 @@ async def attendance_nuveda(
         logger.exception("nuveda attendance processing failed")
         raise HTTPException(400, f"Processing failed: {e}")
 
-    if program_id:
-        for day in summary["days"]:
-            await logic.save_attendance_record(
-                program_id, day["session_name"], day["session_date"], day,
-                day.get("avg_attendance_pct", 0.0), day.get("avg_attentiveness_pct", 0.0),
-                tracker.filename)
+    if matches is None:  # nobody picked: Nuveda's own names and dates decide
+        matches = await _match_to_schedule(p, [
+            {"name": d["session_name"], "date": d["session_date"], "ref": "", "replace": False}
+            for d in summary["days"]])
+    await _save_days(p, matches, summary, threshold, tracker.filename, user)
 
     await audit_mod.log_action(user, "Nuveda attendance processed",
                                f"sessions={summary['sessions_processed']}, file={tracker.filename}, "
                                f"report={report.filename}")
-
-    info_header = quote(json.dumps(summary))
-    return StreamingResponse(
-        io.BytesIO(out_bytes),
-        media_type=XLSX_MEDIA_TYPE,
-        headers={
-            "Content-Disposition": f'attachment; filename="{out_name}"',
-            "X-Process-Info": info_header,
-            "X-Output-Filename": quote(out_name),
-        },
-    )
+    return _tracker_response(out_bytes, out_name, summary)
 
 
 @api.post("/attendance/detect-date")
@@ -1569,6 +1874,353 @@ async def attendance_detect_date(user: CurrentUser, teams: Annotated[UploadFile,
         return {"session_date": parsed.get("session_date")}
     except Exception:
         return {"session_date": None}
+
+
+# --------------------------- SOW status per program and month ---------------------------
+async def _sow_status(sessions, pmap, months, today):
+    """{(program_id, month, year): {state, by, at}} from the same figures the SOW itself
+    uses. Programs with nothing to bill that month are left out."""
+    provision = {m["name"] for m in await logic.list_provision_mentors()}
+    snaps = {}
+    async for s in logic.sow_snapshots_col.find({}, {"_id": 0}):
+        snaps.setdefault((s["program_id"], s["month_label"]), {})[s["mentor"]] = s
+    out = {}
+    for m, y in months:
+        label = f"{MONTH_NAMES[m-1]} {y}"
+        rows = {}
+        for r in _aggregate_sow_sessions(sessions, pmap, m, y, label, None, None, exclude_names=provision).values():
+            rows.setdefault(r["program_id"], {})[r["mentor"]] = (r["sessions_conducted"], round(r["total_hours"], 2))
+        for pid in pmap:
+            saved = snaps.get((pid, label), {})
+            state = status.sow_state(rows.get(pid, {}), saved, status.month_is_over(m, y, today))
+            if state != "none":
+                last = max(saved.values(), key=lambda s: s.get("generated_at") or "", default={})
+                out[(pid, m, y)] = {"state": state, "by": last.get("generated_by", ""),
+                                    "at": last.get("generated_at", "")}
+    return out
+
+
+# --------------------------- My workspace ---------------------------
+SOW_TODO_STATES = ("not_done", "partial", "changed")
+GAP_NOTICE_DAYS = 7  # say a session has no mentor or name this long before it runs
+
+
+def _session_todos(a, today, start):
+    """What one assessed session still needs from the person running the program."""
+    base = {"program_id": a["program_id"], "ref": a["ref"], "date": a["date"],
+            "module": "" if status.is_unnamed(a["module"]) else a["module"]}
+    d = status._iso(a["date"])
+    out = []
+    days = status.attendance_due(a, today, start)
+    if days is not None:
+        out.append({**base, "kind": "attendance", "days": days, "late": days >= status.LATE_AFTER_DAYS,
+                    "label": status.activity_label(a["module"])})
+    if a["decision"] is None and start <= d <= today + timedelta(days=GAP_NOTICE_DAYS):
+        if a["extra"]:
+            out.append({**base, "kind": "extra"})
+        elif not status.activity_label(a["module"]):
+            missing = (["module name"] if status.is_unnamed(a["module"]) else []) + ([] if a["mentors"] else ["mentor"])
+            if missing:
+                out.append({**base, "kind": "gap", "missing": missing})
+    return out
+
+
+async def _workspace(user):
+    """This person's programs (theirs and any they are covering for) and what each needs."""
+    today, start = date.today(), status.reminders_start()
+    mine = {pid: p for pid, p in (await programs_map()).items() if _is_program_member(user, p)}
+    sessions, linked = await _linked_sessions(mine)
+    assessed = [status.assess(o, today) for o in linked if o["program_id"] in mine]
+    sow = await _sow_status(sessions, mine, status.months_since(start, today), today)
+
+    todos = [t for a in assessed for t in _session_todos(a, today, start)]
+    for (pid, m, y), s in sow.items():
+        if s["state"] in SOW_TODO_STATES and not (s["state"] == "partial" and not status.month_is_over(m, y, today)):
+            last_day = date(y + m // 12, m % 12 + 1, 1) - timedelta(days=1)
+            todos.append({"kind": "sow", "program_id": pid, "state": s["state"], "month": m, "year": y,
+                          "month_label": f"{MONTH_NAMES[m-1]} {y}", "date": min(last_day, today).isoformat()})
+    for t in todos:
+        t["program_name"] = mine[t["program_id"]]["name"]
+    # late attendance first, then everything else in date order
+    todos.sort(key=lambda t: (not t.get("late", False), t["date"], t["program_name"]))
+    return mine, assessed, todos, today, start
+
+
+@api.get("/workspace")
+async def workspace(user: TeamUser):
+    mine, assessed, todos, today, start = await _workspace(user)
+    names = await _user_names()
+    programs = []
+    for pid, p in mine.items():
+        if (p.get("status") or "active") == "completed":
+            continue
+        own = [a for a in assessed if a["program_id"] == pid and not a["extra"]
+               and a["bucket"] != "not_counted" and not status.is_reserve(a["module"])]
+        ahead = [a for a in own if a["date"] >= today.isoformat() and a["state"] in ("upcoming", "today")]
+        programs.append({
+            "id": pid, "name": p["name"], "client": p.get("client", ""),
+            "covering_for": "" if _program_owner_id(p) == user["id"] else names.get(_program_owner_id(p), ""),
+            "sessions": len(own), "held": sum(1 for a in own if a["date"] < today.isoformat()),
+            "next": {"date": ahead[0]["date"], "module": ahead[0]["module"]} if ahead else None,
+            "todo": sum(1 for t in todos if t["program_id"] == pid),
+            "has_schedule": any(a["program_id"] == pid and not a["extra"] for a in assessed),
+        })
+    programs.sort(key=lambda r: (-r["todo"], (r["next"] or {}).get("date", "9999"), r["name"]))
+    return {"today": today.isoformat(), "start_date": start.isoformat(), "todos": todos, "programs": programs}
+
+
+@api.get("/workspace/count")
+async def workspace_count(user: TeamUser):
+    """Just the number for the badge in the menu."""
+    return {"todo": len((await _workspace(user))[2])}
+
+
+async def _find_linked_session(program_id, ref):
+    """One session (or attendance that isn't on the schedule) by its ref, or a 404."""
+    _, linked = await _linked_sessions([program_id])
+    found = next((o for o in linked if o["ref"] == ref), None)
+    if found is None:
+        raise HTTPException(404, "That session isn't on the schedule any more. Refresh the page.")
+    return found
+
+
+@api.post("/programs/{program_id}/attendance-not-needed", responses=_R400_403_404)
+async def attendance_not_needed(program_id: str, body: NotNeededIn, user: TeamUser):
+    """Stops the reminders for a session nobody takes attendance for. It then waits for an
+    administrator, because skipping attendance mustn't by itself add to or remove from the count."""
+    p = await programs_col.find_one({"id": program_id}, {"_id": 0})
+    if not p:
+        raise HTTPException(404, PROGRAM_NOT_FOUND)
+    _assert_program_access(user, p)
+    o = await _find_linked_session(program_id, body.ref)
+    reason = body.reason.strip()[:200]
+    if not body.undo:
+        if not reason:
+            raise HTTPException(400, "Say why attendance isn't needed")
+        if o["record"] is not None:
+            raise HTTPException(400, "Attendance is already saved for this session")
+    await logic.set_mark(program_id, o["date"], o["module"], not_needed=None if body.undo else {
+        "reason": reason, "by": user.get("name"), "at": now_iso()})
+    await audit_mod.log_action(user, "Attendance not needed" + (" (undone)" if body.undo else ""),
+                               f"{p.get('name')}: {o['module'] or 'unnamed session'}, {o['date']}"
+                               + ("" if body.undo else f"; {reason}"))
+    return {"ok": True}
+
+
+# --------------------------- Notes ---------------------------
+async def _clean_note(user, fields):
+    if "text" in fields:
+        fields["text"] = (fields["text"] or "").strip()
+        if not fields["text"]:
+            raise HTTPException(400, "Write something in the note first")
+        if len(fields["text"]) > 2000:
+            raise HTTPException(400, "Keep a note under 2,000 characters")
+    if fields.get("due_date"):
+        if status._iso(fields["due_date"]) is None:
+            raise HTTPException(400, "The due date isn't valid")
+    elif "due_date" in fields:
+        fields["due_date"] = None
+    if fields.get("program_id"):
+        p = await programs_col.find_one({"id": fields["program_id"]}, {"_id": 0})
+        if not p or not _can_see_program(user, p):
+            raise HTTPException(400, "Choose one of your own programs, or none")
+    elif "program_id" in fields:
+        fields["program_id"] = None
+    return fields
+
+
+@api.get("/notes")
+async def get_notes(user: TeamUser):
+    """Always the signed-in person's own; there is no way to ask for anyone else's."""
+    return {"notes": await logic.list_notes(user["id"])}
+
+
+@api.post("/notes", responses=_R400)
+async def create_note(body: NoteIn, user: TeamUser):
+    f = await _clean_note(user, body.model_dump())
+    return await logic.add_note(user["id"], f["text"], f["program_id"], f["due_date"])
+
+
+@api.put("/notes/{note_id}", responses=_R400_404)
+async def edit_note(note_id: str, body: NoteUpdateIn, user: TeamUser):
+    fields = await _clean_note(user, body.model_dump(exclude_unset=True))
+    if fields.get("done", False) is None:
+        del fields["done"]
+    if not await logic.update_note(user["id"], note_id, fields):
+        raise HTTPException(404, "Note not found")
+    return {"ok": True}
+
+
+@api.delete("/notes/{note_id}", responses=_R404)
+async def remove_note(note_id: str, user: TeamUser):
+    if not await logic.delete_note(user["id"], note_id):
+        raise HTTPException(404, "Note not found")
+    return {"ok": True}
+
+
+# --------------------------- All programs (admin) ---------------------------
+def _check_month(month, year):
+    if not (1 <= month <= 12 and 2000 <= year <= 2100):
+        raise HTTPException(400, "Choose a valid month")
+
+
+def _overview_session(a):
+    return {"ref": a["ref"], "date": a["date"], "module": "" if status.is_unnamed(a["module"]) else a["module"],
+            "mentors": a["mentors"], "bucket": a["bucket"], "state": a["state"], "reasons": a["reasons"],
+            "decision": a["decision"], "decided_by": (a["mark"] or {}).get("decided_by", ""),
+            "reserve": status.is_reserve(a["module"]), "extra": a["extra"], "saved": _saved_summary(a["record"])}
+
+
+async def _month_overview(month, year):
+    """[(program, assessed sessions that month, counts)] for every program, and all assessed sessions."""
+    today = date.today()
+    pmap = await programs_map()
+    sessions, linked = await _linked_sessions()
+    assessed = [status.assess(o, today) for o in linked if o["program_id"] in pmap]
+    by_program = {}
+    for a in assessed:
+        if status.in_month(a, month, year):
+            by_program.setdefault(a["program_id"], []).append(a)
+    rows = [(p, by_program.get(pid, []), status.month_counts(by_program.get(pid, []))) for pid, p in pmap.items()]
+    return rows, assessed, sessions, pmap, today
+
+
+@api.get("/overview", responses=_R400)
+async def overview(month: int, year: int, user: AdminUser):
+    """Every program for one month: what's done, what's missing, what needs a decision."""
+    _check_month(month, year)
+    rows, assessed, sessions, pmap, today = await _month_overview(month, year)
+    sow = await _sow_status(sessions, pmap, [(month, year)], today)
+    names = await _user_names()
+    scheduled = {a["program_id"] for a in assessed if not a["extra"]}
+    out = []
+    for p, month_sessions, counts in rows:
+        if not month_sessions and (p.get("status") or "active") == "completed":
+            continue
+        out.append({
+            "id": p["id"], "name": p["name"], "client": p.get("client", ""), "status": p.get("status") or "active",
+            "team_member": p.get("team_member", ""),
+            "owner_id": _program_owner_id(p), "owner_name": names.get(_program_owner_id(p), ""),
+            "backup_id": p.get("backup_id"), "backup_name": names.get(p.get("backup_id"), ""),
+            "has_schedule": p["id"] in scheduled, **counts,
+            "sow": sow.get((p["id"], month, year), {"state": "none", "by": "", "at": ""}),
+            "sessions": [_overview_session(a) for a in month_sessions],
+        })
+    # What needs doing comes first; programs with nothing on this month go last.
+    out.sort(key=lambda r: (not r["sessions"], -r["missing"], r["sow"]["state"] not in SOW_TODO_STATES,
+                            -r["checking"], r["name"].lower()))
+    totals = {k: sum(r[k] for r in out)
+              for k in ("completed", "pending", "missing", "upcoming", "checking", "not_counted", "total")}
+    totals["sow"] = sum(1 for r in out if r["sow"]["state"] in SOW_TODO_STATES)
+
+    waiting = {}
+    for a in assessed:
+        d = status._iso(a["date"])
+        if a["bucket"] == "checking" and (d.year, d.month) <= (today.year, today.month) \
+                and (d.month, d.year) != (month, year):
+            waiting[(d.year, d.month)] = waiting.get((d.year, d.month), 0) + 1
+    return {"month": month, "year": year, "month_label": f"{MONTH_NAMES[month-1]} {year}",
+            "today": today.isoformat(), "totals": totals, "programs": out,
+            "checking_elsewhere": [{"month": m, "year": y, "month_label": f"{MONTH_NAMES[m-1]} {y}", "count": n}
+                                   for (y, m), n in sorted(waiting.items(), reverse=True)]}
+
+
+@api.post("/session-decisions", responses=_R400_404)
+async def session_decisions(body: DecisionsIn, user: AdminUser):
+    """An administrator says whether sessions in "Needs checking" count. Any month, any time."""
+    if body.decision not in ("count", "skip", None):
+        raise HTTPException(400, "The decision has to be count or skip")
+    if not body.items:
+        raise HTTPException(400, "Choose at least one session")
+    _, linked = await _linked_sessions({i.program_id for i in body.items})
+    by_ref = {(o["program_id"], o["ref"]): o for o in linked}
+    chosen = []
+    for i in body.items:
+        o = by_ref.get((i.program_id, i.ref))
+        if o is None:
+            raise HTTPException(404, "One of these sessions isn't on the schedule any more. Refresh the page.")
+        chosen.append(o)
+    pmap = await programs_map()
+    label = {"count": "Session counted", "skip": "Session not counted", None: "Session decision undone"}[body.decision]
+    for o in chosen:
+        await logic.set_mark(o["program_id"], o["date"], o["module"], decision=body.decision,
+                             decided_by=user.get("name") if body.decision else None,
+                             decided_at=now_iso() if body.decision else None)
+        await audit_mod.log_action(user, label, f"{pmap.get(o['program_id'], {}).get('name', 'Unknown')}: "
+                                                f"{o['module'] or 'unnamed session'}, {o['date']}")
+    return {"updated": len(chosen)}
+
+
+@api.get("/overview/export", responses=_R400_404)
+async def overview_export(month: int, year: int, user: AdminUser, program_id: str = ""):
+    """The month as Excel: the session count, then one attendance tab per program."""
+    _check_month(month, year)
+    rows, _, _, pmap, _ = await _month_overview(month, year)
+    if program_id and program_id not in pmap:
+        raise HTTPException(404, PROGRAM_NOT_FOUND)
+    names = await _user_names()
+    label = f"{MONTH_NAMES[month-1]} {year}"
+    programs = [{"name": p["name"], "client": p.get("client", ""),
+                 "owner": names.get(_program_owner_id(p)) or p.get("team_member", ""),
+                 "counts": counts, "sessions": month_sessions}
+                for p, month_sessions, counts in rows
+                if month_sessions and (not program_id or p["id"] == program_id)]
+    if not programs:
+        raise HTTPException(400, f"There are no sessions in {label} to download")
+    programs.sort(key=lambda p: (p["client"].lower(), p["name"].lower()))
+    data = build_monthly_excel(label, programs)
+    base = re.sub(r"[^\w\-]+", "_", programs[0]["name"]).strip("_") if program_id else "Session_Count_and_Attendance"
+    fname = f"{base or 'Program'}_{label.replace(' ', '_')}.xlsx"
+    await audit_mod.log_action(user, "Monthly count downloaded",
+                               f"{label}; {programs[0]['name'] if program_id else f'{len(programs)} programs'}")
+    # filename* carries the real name; the plain one has to be ASCII or the header is refused
+    ascii_name = fname.encode("ascii", "ignore").decode() or "Program.xlsx"
+    return StreamingResponse(
+        io.BytesIO(data), media_type=XLSX_MEDIA_TYPE,
+        headers={"Content-Disposition": f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(fname)}",
+                 "X-Output-Filename": quote(fname)})
+
+
+# --------------------------- Mentors filled in by mistake (admin) ---------------------------
+async def _mentors_to_review():
+    """Schedules uploaded before blank mentors stayed blank had the program's first mentor
+    filled in, which put reserve slots and kick-offs on that mentor's SOW. What the file said
+    wasn't kept, so these are the likely ones: an old row, that very mentor, and a slot that
+    normally has none. Anything added or edited since is confirmed already."""
+    pmap = await programs_map()
+    out = []
+    for s in await clean_sessions({"mentor_confirmed": {"$ne": True}}):
+        p = pmap.get(s.get("program_id"))
+        first = ((p or {}).get("mentors") or [""])[0].strip().lower()
+        label = status.activity_label(s.get("topic"))
+        if first and label and (s.get("mentor_name") or "").strip().lower() == first:
+            out.append({"id": s["id"], "program_id": p["id"], "program_name": p["name"], "date": s["date"],
+                        "module": s.get("topic", ""), "label": label, "mentor": s["mentor_name"],
+                        "hours": session_hours(s)})
+    out.sort(key=lambda r: (r["program_name"].lower(), r["date"]))
+    return out
+
+
+@api.get("/mentor-review")
+async def mentor_review(user: AdminUser):
+    return {"sessions": await _mentors_to_review()}
+
+
+@api.post("/mentor-review", responses=_R400)
+async def mentor_review_decide(body: MentorReviewIn, user: AdminUser):
+    if body.action not in ("clear", "keep"):
+        raise HTTPException(400, "The action has to be clear or keep")
+    listed = {s["id"]: s for s in await _mentors_to_review()}
+    chosen = [listed[i] for i in body.session_ids if i in listed]
+    if not chosen:
+        raise HTTPException(400, "Nothing left to review in that selection. Refresh the page.")
+    fields = {"mentor_confirmed": True, **({"mentor_name": ""} if body.action == "clear" else {})}
+    await sessions_col.update_many({"id": {"$in": [s["id"] for s in chosen]}}, {"$set": fields})
+    for s in chosen:
+        await audit_mod.log_action(
+            user, "Mentor removed from slot" if body.action == "clear" else "Mentor confirmed on slot",
+            f"{s['program_name']}: {s['module']}, {s['date']} ({s['mentor']})")
+    return {"updated": len(chosen)}
 
 
 # --------------------------- Auth ---------------------------

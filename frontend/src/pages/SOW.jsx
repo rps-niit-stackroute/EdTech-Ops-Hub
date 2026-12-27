@@ -8,6 +8,7 @@ import { Card } from "@/components/ui/card";
 import { Label } from "@/components/ui/label";
 import { Input } from "@/components/ui/input";
 import MultiSelect from "@/components/MultiSelect";
+import { programLabel } from "@/lib/programs";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import ProvisionPanel from "@/components/ProvisionPanel";
 import {
@@ -26,16 +27,20 @@ function deltaColorClass(sessDelta, hoursDelta) {
 
 function MentorSowTab() {
   const now = new Date();
-  const [month, setMonth] = useState(String(now.getMonth() + 1));
-  const [year, setYear] = useState(now.getFullYear());
+  // My Workspace links here with the month and program already chosen.
+  const [linked] = useState(() => new URLSearchParams(window.location.search));
+  const [month, setMonth] = useState(linked.get("month") || String(now.getMonth() + 1));
+  const [year, setYear] = useState(Number(linked.get("year")) || now.getFullYear());
   const [meta, setMeta] = useState({ mentors: [], programs: [] });
   const [selMentors, setSelMentors] = useState([]);
-  const [selPrograms, setSelPrograms] = useState([]);
+  const [selPrograms, setSelPrograms] = useState(linked.get("program") ? [linked.get("program")] : []);
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(false);
   const [downloading, setDownloading] = useState(false);
 
-  useEffect(() => { api.get("/meta").then((r) => setMeta(r.data)); }, []);
+  useEffect(() => {
+    api.get("/meta").then((r) => setMeta({ ...r.data, programs: r.data.programs.filter((p) => p.mine !== false) }));
+  }, []);
 
   const qs = () => {
     const p = new URLSearchParams({ month, year: String(year) });
@@ -83,7 +88,7 @@ function MentorSowTab() {
   return (
     <div data-testid="mentor-sow-tab">
       <Card className="mb-6 rounded-md border-slate-200 p-5">
-        <div className="grid grid-cols-1 gap-4 md:grid-cols-5">
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-[1fr_1fr_1.2fr_2.2fr_auto]">
           <div>
             <Label className="label-caps">Month</Label>
             <Select value={month} onValueChange={setMonth}>
@@ -108,12 +113,12 @@ function MentorSowTab() {
           <div>
             <Label className="label-caps">Programs</Label>
             <div className="mt-2">
-              <MultiSelect options={meta.programs.map((p) => ({ value: p.id, label: p.name }))}
-                selected={selPrograms} onChange={setSelPrograms} placeholder="All programs" testid="sow-programs" />
+              <MultiSelect options={meta.programs.map((p) => ({ value: p.id, label: programLabel(p) }))}
+                selected={selPrograms} onChange={setSelPrograms} placeholder="All programs" testid="sow-programs" wide />
             </div>
           </div>
-          <div className="flex items-end">
-            <Button className="w-full bg-slate-900 hover:bg-slate-800" onClick={generate} disabled={loading} data-testid="sow-generate-btn">
+          <div className="flex items-end md:col-span-2 xl:col-span-1">
+            <Button className="w-full" onClick={generate} disabled={loading} data-testid="sow-generate-btn">
               {loading ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <FileSpreadsheet className="mr-2 h-4 w-4" />}
               Generate SOW
             </Button>
@@ -175,6 +180,19 @@ function MentorSowTab() {
         </Card>
       )}
 
+      {data && data.no_mentor?.length > 0 && (
+        <Card className="mb-6 rounded-md border-amber-300 bg-amber-50 p-5 text-sm text-amber-800" data-testid="sow-no-mentor">
+          <p className="font-semibold">
+            {data.no_mentor.length} session{data.no_mentor.length === 1 ? " has" : "s have"} no mentor on the schedule, so {data.no_mentor.length === 1 ? "it isn't" : "they aren't"} in this SOW
+          </p>
+          <ul className="mt-2 max-h-40 space-y-0.5 overflow-y-auto text-xs">
+            {data.no_mentor.map((s) => (
+              <li key={`${s.program_id}-${s.date}-${s.module}`}>{dayjs(s.date).format("DD MMM YYYY")} · {s.module || "(no module name)"} · {s.program_name}</li>
+            ))}
+          </ul>
+        </Card>
+      )}
+
       {data && (
         <Card className="overflow-hidden rounded-md border-slate-200" data-testid="sow-preview">
           <div className="flex items-center justify-between border-b border-slate-200 bg-slate-50 px-5 py-3">
@@ -196,7 +214,7 @@ function MentorSowTab() {
             <div className="overflow-x-auto">
               <table className="w-full text-sm">
                 <thead>
-                  <tr className="bg-slate-900 text-left text-xs uppercase tracking-wider text-white">
+                  <tr className="bg-primary text-left text-xs uppercase tracking-wider text-white">
                     <th className="px-4 py-2.5 font-semibold">Month</th>
                     <th className="px-4 py-2.5 font-semibold">Trainer</th>
                     <th className="px-4 py-2.5 text-right font-semibold">Duration Hours</th>

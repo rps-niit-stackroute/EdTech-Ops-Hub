@@ -118,7 +118,7 @@ export default function Settings() {
       <Card className="mb-6 rounded-md border-slate-200 p-6" data-testid="backup-section">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-start gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-md bg-slate-900 text-white">
+            <div className="flex h-10 w-10 items-center justify-center rounded-md bg-primary text-white">
               <Database className="h-5 w-5" />
             </div>
             <div>
@@ -132,7 +132,7 @@ export default function Settings() {
               </p>
             </div>
           </div>
-          <Button className="bg-slate-900 hover:bg-slate-800" onClick={downloadBackup} disabled={downloading} data-testid="download-backup-btn">
+          <Button onClick={downloadBackup} disabled={downloading} data-testid="download-backup-btn">
             {downloading ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Download className="mr-2 h-4 w-4" />}
             Download Full Backup
           </Button>
@@ -147,7 +147,7 @@ export default function Settings() {
           </div>
           <Dialog open={addOpen} onOpenChange={setAddOpen}>
             <DialogTrigger asChild>
-              <Button className="bg-slate-900 hover:bg-slate-800" data-testid="add-user-btn"><UserPlus className="mr-2 h-4 w-4" /> Add User</Button>
+              <Button data-testid="add-user-btn"><UserPlus className="mr-2 h-4 w-4" /> Add User</Button>
             </DialogTrigger>
             <DialogContent data-testid="add-user-dialog">
               <DialogHeader><DialogTitle className="font-display">New User Account</DialogTitle></DialogHeader>
@@ -164,7 +164,7 @@ export default function Settings() {
                 </div>
               </div>
               <DialogFooter>
-                <Button className="bg-slate-900 hover:bg-slate-800" onClick={createUser} disabled={saving} data-testid="user-save-btn">
+                <Button onClick={createUser} disabled={saving} data-testid="user-save-btn">
                   {saving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : null} Create User
                 </Button>
               </DialogFooter>

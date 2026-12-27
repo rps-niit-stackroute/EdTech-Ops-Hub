@@ -31,7 +31,7 @@ function AuditLogBody({ loading, rows }) {
     <div className="overflow-x-auto">
       <table className="w-full text-sm">
         <thead>
-          <tr className="bg-slate-900 text-left text-xs uppercase tracking-wider text-white">
+          <tr className="bg-primary text-left text-xs uppercase tracking-wider text-white">
             <th className="px-4 py-2.5">Timestamp</th>
             <th className="px-4 py-2.5">User</th>
             <th className="px-4 py-2.5">Role</th>

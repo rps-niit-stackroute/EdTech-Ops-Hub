@@ -1,8 +1,9 @@
-"""Business logic: program health scores, mentor availability, attendance records."""
+"""Business logic: schedule variance, mentor availability, attendance records."""
 import uuid
 from datetime import datetime, date, timezone, timedelta
 
 from db import db
+from delivery_status import latest_records, module_key
 from excel_utils import time_to_minutes
 
 attendance_records_col = db["attendance_records"]
@@ -13,6 +14,12 @@ schedule_changes_col = db["schedule_changes"]
 provision_mentors_col = db["provision_mentors"]
 provision_charges_col = db["provision_charges"]
 mentor_unavailability_col = db["mentor_unavailability"]
+# One per program + date + module: "attendance not needed", and an administrator's decision
+# on whether a session counts. Kept apart from the session itself because re-uploading a
+# schedule replaces every session, and these have to survive that.
+session_marks_col = db["session_marks"]
+# Each person's own notes. Only ever read by user_id, administrators included.
+notes_col = db["notes"]
 
 # Starting Provision roster — billed separately from the regular Mentor SOW.
 # Seeded once; admins can rename (to match real session mentor names) or
@@ -24,14 +31,6 @@ DEFAULT_PROVISION_MENTORS = [
 
 def _today():
     return date.today()
-
-
-def health_color(score):
-    if score >= 75:
-        return "green"
-    if score >= 50:
-        return "amber"
-    return "red"
 
 
 def _iso_date(value):
@@ -80,50 +79,6 @@ def variance_summary(sessions):
         "max_delay_days": max(delays, default=0),
         "avg_delay_days": round(sum(delays) / len(delays), 1) if delays else 0,
         "end_slip_days": end_slip,
-    }
-
-
-async def compute_health(program_id, sessions=None):
-    """Equal-weighted (33.33% each): attendance %, attentiveness %, completion rate."""
-    if sessions is None:
-        sessions = []
-        async for s in db["sessions"].find({"program_id": program_id}, {"_id": 0}):
-            sessions.append(s)
-
-    # attendance & attentiveness from saved attendance records
-    recs = []
-    async for r in attendance_records_col.find({"program_id": program_id}, {"_id": 0}):
-        recs.append(r)
-    if recs:
-        attendance = round(sum(r["attendance_pct"] for r in recs) / len(recs))
-        attentiveness = round(sum(r["attentiveness_pct"] for r in recs) / len(recs))
-    else:
-        attendance = 0
-        attentiveness = 0
-
-    # session completion rate: conducted (date <= today) / total scheduled
-    total = len(sessions)
-    today = _today()
-    conducted = 0
-    for s in sessions:
-        try:
-            d = datetime.strptime(s["date"], "%Y-%m-%d").date()
-            if d <= today:
-                conducted += 1
-        except Exception:
-            pass
-    completion = round((conducted / total) * 100) if total else 0
-
-    score = round((attendance + attentiveness + completion) / 3.0)
-    return {
-        "score": score,
-        "color": health_color(score),
-        "attendance": attendance,
-        "attentiveness": attentiveness,
-        "completion": completion,
-        "conducted": conducted,
-        "total_sessions": total,
-        "has_attendance_data": bool(recs),
     }
 
 
@@ -231,9 +186,11 @@ async def delete_mentor_unavailability(period_id):
     return r.deleted_count > 0
 
 
-async def diff_sow_changes(month_label, year, grouped):
+async def diff_sow_changes(month_label, year, grouped, in_scope=None):
     """Compare freshly computed SOW rows against the last-downloaded baseline for the
     same program+mentor+month. Read-only — does not touch the stored baseline.
+    in_scope(program_id, mentor): what this SOW was asked to cover. Without it, a SOW for
+    one program reports every other program's baseline as "removed".
     Surfaces schedule drift (added/removed/rescheduled sessions) since the SOW was
     last actually generated, so a team member doesn't have to remember the schedule
     changed after the fact."""
@@ -266,6 +223,8 @@ async def diff_sow_changes(month_label, year, grouped):
         key = (baseline["program_id"], baseline["mentor"])
         if key in seen_keys or baseline["sessions_conducted"] == 0:
             continue
+        if in_scope is not None and not in_scope(*key):
+            continue
         changes.append({
             "program_id": baseline["program_id"], "program_name": baseline["program_name"],
             "project_code": baseline.get("project_code", ""), "mentor": baseline["mentor"],
@@ -296,7 +255,8 @@ async def record_sow_snapshot(month_label, year, grouped, generated_by):
             )
 
 
-async def record_sow_history(month, month_label, year, mentors, programs, grand, filename, downloaded_by):
+async def record_sow_history(month, month_label, year, mentors, programs, grand, filename, downloaded_by,
+                             downloaded_by_id=None):
     """One entry per actual SOW download (the billed artifact) — not previews.
     Powers the SOW History tab so a team member can see what's already gone out
     and re-download a past month without re-entering the filters."""
@@ -304,16 +264,22 @@ async def record_sow_history(month, month_label, year, mentors, programs, grand,
         "id": str(uuid.uuid4()), "month": month, "month_label": month_label, "year": year,
         "mentors": mentors, "programs": programs,
         "total_sessions": grand["sessions"], "total_hours": grand["hours"],
-        "filename": filename, "downloaded_by": downloaded_by,
+        "filename": filename, "downloaded_by": downloaded_by, "downloaded_by_id": downloaded_by_id,
         "downloaded_at": datetime.now(timezone.utc).isoformat(),
     }
     await sow_history_col.insert_one(doc)
     return {k: v for k, v in doc.items() if k != "_id"}
 
 
-async def list_sow_history(limit=100):
+async def list_sow_history(limit=100, user=None):
+    """Every SOW download, or just this user's. Downloads from before the account id was
+    kept are matched on the name they were saved under."""
+    query = {} if user is None else {"$or": [
+        {"downloaded_by_id": user["id"]},
+        {"downloaded_by_id": None, "downloaded_by": user.get("name")},
+    ]}
     out = []
-    async for d in sow_history_col.find({}, {"_id": 0}).sort("downloaded_at", -1).limit(limit):
+    async for d in sow_history_col.find(query, {"_id": 0}).sort("downloaded_at", -1).limit(limit):
         out.append(d)
     return out
 
@@ -415,8 +381,27 @@ async def delete_provision_charge(charge_id):
     return r.deleted_count > 0
 
 
+async def _records_for_key(program_id, date_str, key):
+    out = []
+    async for r in attendance_records_col.find({"program_id": program_id, "date": date_str}, {"_id": 0}):
+        if module_key(r.get("session_name")) == key:
+            out.append(r)
+    return out
+
+
+async def find_attendance_record(program_id, session_name, date_str):
+    """The attendance already saved for this module on this date, or None."""
+    found = await _records_for_key(program_id, date_str, module_key(session_name))
+    return next(iter(latest_records(found).values()), None)
+
+
 async def save_attendance_record(program_id, session_name, date_str, info, attendance_pct,
-                                 attentiveness_pct, filename):
+                                 attentiveness_pct, filename, saved_by=None, extra=False, threshold=None):
+    """One record per program + date + module: processing the same session again replaces
+    it. A different module on the same day is a different session and keeps its own.
+    extra: the person said this session isn't on the schedule."""
+    now = datetime.now(timezone.utc).isoformat()
+    previous = await _records_for_key(program_id, date_str, module_key(session_name))
     doc = {
         "id": str(uuid.uuid4()),
         "program_id": program_id,
@@ -426,8 +411,80 @@ async def save_attendance_record(program_id, session_name, date_str, info, atten
         "attentiveness_pct": round(attentiveness_pct),
         "present": info.get("present", 0),
         "enrolled": info.get("enrolled", 0),
+        "learners": info.get("learners", []),
+        "threshold": threshold,
+        "extra": bool(extra),
         "filename": filename,
-        "created_at": datetime.now(timezone.utc).isoformat(),
+        "saved_by": saved_by,
+        "created_at": previous[0]["created_at"] if previous else now,
+        "updated_at": now,
     }
     await attendance_records_col.insert_one(doc)
+    if previous:  # only once the new one is safely in
+        await attendance_records_col.delete_many({"id": {"$in": [p["id"] for p in previous]}})
     return {k: v for k, v in doc.items() if k != "_id"}
+
+
+# --------------------------- Decisions about a session ---------------------------
+async def list_marks(program_ids=None):
+    query = {} if program_ids is None else {"program_id": {"$in": list(program_ids)}}
+    return [m async for m in session_marks_col.find(query, {"_id": 0})]
+
+
+async def set_mark(program_id, date_str, module, **fields):
+    """Sets 'not_needed' and/or 'decision' on one session; None clears that field."""
+    key = {"program_id": program_id, "date": date_str, "module_key": module_key(module)}
+    await session_marks_col.update_one(
+        key, {"$set": {**key, "module": module, **fields,
+                       "updated_at": datetime.now(timezone.utc).isoformat()}}, upsert=True)
+
+
+async def follow_session(program_id, old_date, old_module, new_date, new_module):
+    """A session was moved or renamed on the schedule: its attendance and any decision about
+    it go with it, or it would look unrecorded under its new date or name. Does nothing while
+    another mentor's row for the same session still has the old one."""
+    old, new = (old_date, module_key(old_module)), (new_date, module_key(new_module))
+    if old == new:
+        return
+    async for s in db["sessions"].find({"program_id": program_id, "date": old_date,
+                                        "status": {"$ne": "cancelled"}}, {"_id": 0, "topic": 1}):
+        if module_key(s.get("topic")) == old[1]:
+            return
+    if not await _records_for_key(program_id, *new):
+        for r in await _records_for_key(program_id, *old):
+            await attendance_records_col.update_one(
+                {"id": r["id"]}, {"$set": {"date": new_date, "session_name": new_module}})
+    new_key = {"program_id": program_id, "date": new_date, "module_key": new[1]}
+    if not await session_marks_col.find_one(new_key, {"_id": 1}):
+        await session_marks_col.update_one(
+            {"program_id": program_id, "date": old_date, "module_key": old[1]},
+            {"$set": {**new_key, "module": new_module}})
+
+
+# --------------------------- Notes ---------------------------
+async def list_notes(user_id):
+    notes = [n async for n in notes_col.find({"user_id": user_id}, {"_id": 0})]
+    # open before done, then by due date (undated last), then newest
+    notes.sort(key=lambda n: n["created_at"], reverse=True)
+    notes.sort(key=lambda n: (n["done"], n.get("due_date") or "9999"))
+    return notes
+
+
+async def add_note(user_id, text, program_id, due_date):
+    now = datetime.now(timezone.utc).isoformat()
+    doc = {"id": str(uuid.uuid4()), "user_id": user_id, "text": text, "program_id": program_id,
+           "due_date": due_date, "done": False, "created_at": now, "updated_at": now}
+    await notes_col.insert_one(doc)
+    return {k: v for k, v in doc.items() if k != "_id"}
+
+
+async def update_note(user_id, note_id, fields):
+    r = await notes_col.update_one(
+        {"id": note_id, "user_id": user_id},
+        {"$set": {**fields, "updated_at": datetime.now(timezone.utc).isoformat()}})
+    return r.matched_count > 0
+
+
+async def delete_note(user_id, note_id):
+    r = await notes_col.delete_one({"id": note_id, "user_id": user_id})
+    return r.deleted_count > 0
